@@ -66,3 +66,6 @@ class JaggedTest(unittest.TestCase):
 
     def test_concat(self):
         self.concat()
+
+    def test_concat_prefix(self):
+        self.concat(prefix=2)

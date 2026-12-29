@@ -1884,6 +1884,13 @@ _concat_vjp = vtc.autodiff(
 )
 
 
+_concat_prefix_vjp = vtc.autodiff(
+    concat_2D_jagged_jagged_w_prefix,
+    fast_math=True,
+    zeroed_grad_args=("ValuesA", "ValuesB"),
+)
+
+
 def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
     # Normalize strides for paired primal/gradient pointers. In particular,
     # a dense side arrives with a batch dimension and replace can skip rows.
@@ -1894,7 +1901,19 @@ def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
     width = dy.size(1)
     batches = (offsets_b if ctx.is_dense_a else offsets_a).size(0) - 1
     grid = (ctx.max_seq_len, batches)
-    _concat_vjp[grid](
+    if ctx.n_prefix_from_right:
+        kernel = _concat_prefix_vjp
+        options = dict(n_prefix_from_B=ctx.n_prefix_from_right)
+    else:
+        kernel = _concat_vjp
+        options = dict(
+            DenseSize=ctx.dense_size,
+            stride_dense_batch=ctx.dense_size * width,
+            IS_DENSE_A=ctx.is_dense_a,
+            IS_DENSE_B=ctx.is_dense_b,
+            IS_REPLACE=ctx.is_replace,
+        )
+    kernel[grid](
         OffsetsA=vtc.Const(offsets_a),
         ValuesA=vtc.Duplicated(a, da),
         OffsetsB=vtc.Const(offsets_b),
@@ -1905,11 +1924,7 @@ def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
         stride_bd=b.stride(-2),
         stride_od=width,
         BLOCK_D=triton.next_power_of_2(width),
-        DenseSize=ctx.dense_size,
-        stride_dense_batch=ctx.dense_size * width,
-        IS_DENSE_A=ctx.is_dense_a,
-        IS_DENSE_B=ctx.is_dense_b,
-        IS_REPLACE=ctx.is_replace,
+        **options,
     )
     return da, db
 
@@ -2014,7 +2029,7 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
         ctx, d_out: torch.Tensor
     ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None]:
         offsets_a, offsets_b, a, b = ctx.saved_tensors
-        if not ctx.use_lb and not ctx.multirow and not ctx.n_prefix_from_right:
+        if not ctx.use_lb and not ctx.multirow:
             da, db = _concat_backward(ctx, a, b, offsets_a, offsets_b, d_out)
             return None, da, db, None, None, None, None
         is_dense_a, is_dense_b, is_replace = (

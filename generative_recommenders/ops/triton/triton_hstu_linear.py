@@ -75,6 +75,9 @@ def _get_layer_norm_mul_dropout_fwd_multirow_configs() -> List[triton.Config]:
 
 from generative_recommenders.ops.utils import is_sm100_plus
 
+# @manual=//triton:triton
+from triton.language.extra import libdevice
+
 try:
     # @manual=//triton:triton
     from triton.language.extra.libdevice import fast_dividef
@@ -2651,7 +2654,7 @@ def _helion_ln_mul_dropout_fwd(
     var = tl.sum(x_mean * x_mean, axis=0) * inv_D
 
     # Compute reciprocal standard deviation
-    rstd_val = tl.rsqrt(var + eps)
+    rstd_val = libdevice.rsqrt(var + eps)
 
     # Normalize
     y_norm = x_mean * rstd_val

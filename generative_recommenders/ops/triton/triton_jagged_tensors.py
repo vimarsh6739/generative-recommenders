@@ -691,6 +691,11 @@ def _split_2D_jagged(
     tl.store(out_ptrs, v, mask=offs_d < D)
 
 
+_concat_single_vjp = vtc.autodiff(
+    _concat_2D_jagged,
+    fast_math=True,
+    zeroed_grad_args=("ValuesA", "ValuesB"),
+)
 _concat_multi_vjp = vtc.autodiff(
     concat_2D_jagged_multirow.fn,
     fast_math=True,
@@ -706,9 +711,15 @@ def _concat_backward(ctx, dy):
     b, db, result_b = _concat_input(b)
     width = dy.size(1)
     batches = _jagged_batch_size(result_b.size(0), ob, ctx.max_len_b)
-    config = ctx.config.all_kwargs()
-    grid = (triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]), batches)
-    _concat_multi_vjp[grid](
+    if ctx.config is None:
+        kernel = _concat_single_vjp
+        grid = (ctx.max_seq_len, batches)
+        config = {}
+    else:
+        kernel = _concat_multi_vjp
+        config = ctx.config.all_kwargs()
+        grid = (triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]), batches)
+    kernel[grid](
         ValuesA=vtc.Duplicated(a, da),
         ValuesB=vtc.Duplicated(b, db),
         OffsetsA=vtc.Const(oa),
@@ -758,8 +769,6 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
         ctx.save_for_backward(offsets_a, offsets_b, values_a, values_b)
         ctx.config = concat_2D_jagged_multirow.best_config if is_sm100_plus() else None
         ctx.max_seq_len = max_seq_len
-        ctx.total_len_a = values_a.shape[0]
-        ctx.total_len_b = values_b.shape[0]
         ctx.max_len_a = max_len_a
         ctx.max_len_b = max_len_b
         ctx.n_prefix_from_B = n_prefix_from_B
@@ -770,23 +779,8 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
     def backward(
         ctx, d_out: torch.Tensor
     ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None, None]:
-        if ctx.config is not None:
-            da, db = _concat_backward(ctx, d_out)
-            return None, da, db, None, None, None, None, None
-        offsets_a, offsets_b, _, _ = ctx.saved_tensors
-        d_values_a, d_values_b = triton_split_2D_jagged_fwd(
-            d_out,
-            offsets_a,
-            offsets_b,
-            ctx.max_seq_len,
-            ctx.max_len_a,
-            ctx.max_len_b,
-            ctx.total_len_a,
-            ctx.total_len_b,
-            ctx.n_prefix_from_B,
-            True,
-        )
-        return None, d_values_a, d_values_b, None, None, None, None, None
+        da, db = _concat_backward(ctx, d_out)
+        return None, da, db, None, None, None, None, None
 
 
 class _Split2DJaggedFunction(torch.autograd.Function):

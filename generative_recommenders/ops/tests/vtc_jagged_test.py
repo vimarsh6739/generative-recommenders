@@ -185,3 +185,6 @@ class JaggedTest(unittest.TestCase):
 
     def test_tensor_concat_multi(self):
         self.tensor_concat(True)
+
+    def test_tensor_concat(self):
+        self.tensor_concat(False)

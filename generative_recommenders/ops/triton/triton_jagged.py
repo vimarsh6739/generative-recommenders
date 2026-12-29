@@ -29,6 +29,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.common import (
     autotune_max_seq_len,
     fine_grained_autotune_max_seq_len,
@@ -878,7 +879,7 @@ def jagged_dense_broadcast_add_kernel(
     Dense,
     Out,
     AUTOTUNE_MAX_SEQ_LEN,
-    D,
+    D: tl.constexpr,
     stride_jn,
     stride_db,
     stride_on,
@@ -905,23 +906,22 @@ def jagged_dense_broadcast_add_kernel(
     offs_d = tl.arange(0, BLOCK_D)
     jagged_ptrs = Jagged + offs_n[:, None] * stride_jn + offs_d[None, :]
     dense_ptrs = Dense + offs_d
-    out_ptrs = Out + offs_n[:, None] * stride_jn + offs_d[None, :]
+    out_ptrs = Out + offs_n[:, None] * stride_on + offs_d[None, :]
+    # A static width bounds reverse scratch. Derive addresses from the
+    # induction variable so the write-only Out never crosses a loop edge.
     for d in range(0, D, BLOCK_D):
         jg = tl.load(
-            jagged_ptrs,
+            jagged_ptrs + d,
             # pyre-fixme[16]: `int` has no attribute `__getitem__`.
             mask=(offs_n[:, None] < seq_len) & ((d + offs_d)[None, :] < D),
         )
-        dn = tl.load(dense_ptrs, mask=d + offs_d < D)
+        dn = tl.load(dense_ptrs + d, mask=d + offs_d < D)
         out = jg + dn[None, :]
         tl.store(
-            out_ptrs,
+            out_ptrs + d,
             out,
             mask=(offs_n[:, None] < seq_len) & ((d + offs_d)[None, :] < D),
         )
-        dense_ptrs += BLOCK_D
-        jagged_ptrs += BLOCK_D
-        out_ptrs += BLOCK_D
 
 
 @triton.jit
@@ -964,6 +964,13 @@ def jagged_reduce_sum(
     )
 
 
+_broadcast_vjp = vtc.autodiff(
+    jagged_dense_broadcast_add_kernel.fn,
+    fast_math=True,
+    zeroed_grad_args=("Jagged", "Dense"),
+)
+
+
 class _JaggedDenseBroadcastAddFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -998,7 +1005,9 @@ class _JaggedDenseBroadcastAddFunction(torch.autograd.Function):
             BLOCK_D=BLOCK_D,
         )
 
-        ctx.save_for_backward(seq_offsets)
+        ctx.save_for_backward(seq_offsets, jagged, dense)
+        # Capture this call's autotuned tile before another shape runs.
+        ctx.config = jagged_dense_broadcast_add_kernel.best_config
         ctx.max_seq_len = max_seq_len
         ctx.B = B
         ctx.D = D
@@ -1009,20 +1018,33 @@ class _JaggedDenseBroadcastAddFunction(torch.autograd.Function):
     def backward(
         ctx, d_out: torch.Tensor
     ) -> Tuple[None, None, torch.Tensor, torch.Tensor]:
-        seq_offsets = ctx.saved_tensors[0]
-        d_dense = torch.empty((ctx.B, ctx.D), device=d_out.device, dtype=d_out.dtype)
-        BLOCK_D = triton.next_power_of_2(ctx.D) if ctx.D < 64 else 64
-        jagged_reduce_sum[(ctx.B, triton.cdiv(ctx.D, BLOCK_D))](
-            seq_offsets=seq_offsets,
-            Jagged=d_out,
-            Out=d_dense,
-            D=ctx.D,
-            stride_jn=d_out.stride(0),
-            stride_ob=d_dense.stride(0),
-            # pyrefly: ignore [bad-argument-type]
-            BLOCK_D=BLOCK_D,
-        )
-        return None, None, d_out, d_dense
+        offsets, jagged, dense = ctx.saved_tensors
+        jagged = jagged.contiguous()
+        # Match jagged_reduce_sum's FP32 accumulator across row tiles.
+        # Widening the addend changes neither input's local sensitivity.
+        dense_dtype = dense.dtype
+        if dense_dtype in (torch.float16, torch.bfloat16):
+            dense = dense.float()
+        dense = dense.contiguous()
+        dj = torch.zeros_like(jagged)
+        dd = torch.zeros_like(dense)
+        if jagged.numel():
+            block_n = ctx.config.kwargs["BLOCK_N"]
+            grid = (ctx.B, triton.cdiv(ctx.max_seq_len, block_n))
+            _broadcast_vjp[grid](
+                vtc.Const(offsets),
+                vtc.Duplicated(jagged, dj),
+                vtc.Duplicated(dense, dd),
+                vtc.DuplicatedNoNeed.from_seed(d_out),
+                autotune_max_seq_len(ctx.max_seq_len),
+                ctx.D,
+                jagged.stride(0),
+                dense.stride(0),
+                ctx.D,
+                BLOCK_D=min(64, triton.next_power_of_2(ctx.D)),
+                **ctx.config.all_kwargs(),
+            )
+        return None, None, dj, dd.to(dense_dtype)
 
 
 def triton_jagged_dense_bmm_add_fwd(

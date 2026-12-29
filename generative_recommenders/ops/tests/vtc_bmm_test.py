@@ -68,3 +68,42 @@ class BmmTest(unittest.TestCase):
 
     def test_zero_width(self):
         self.check_product("broadcast", torch.float32, k=0)
+
+    def test_wide_sparse_grid(self):
+        # The upstream storage test uses this grid with random dense lengths.
+        # Keep both end sequences so the oracle fits on smaller GPUs. Saving
+        # a copy of every reduction tile in reverse would take 390 GiB here.
+        torch.manual_seed(41)
+        batch, maximum, width = 130, 32768, 512
+        lengths = [maximum] + [0] * (batch - 2) + [17]
+        offsets = torch.tensor([0, *lengths], device="cuda").cumsum(0)
+        x, w, b = (
+            torch.randn(shape, device="cuda", requires_grad=True)
+            for shape in (
+                (sum(lengths), width),
+                (batch, width, width),
+                (batch, width),
+            )
+        )
+        got = ops.triton_jagged_dense_bmm_add(maximum, offsets, x, w, b)
+        dy = torch.randn_like(got)
+        inputs = (x, w, b)
+        grads = torch.autograd.grad(got, inputs, dy)
+        a, weight, bias = oracle_inputs = [
+            t.detach().double().requires_grad_() for t in inputs
+        ]
+        ref = torch.cat(
+            [
+                a[:maximum] @ weight[0] + bias[0],
+                a[maximum:] @ weight[-1] + bias[-1],
+            ]
+        )
+        expected = torch.autograd.grad(ref, oracle_inputs, dy.double())
+        for value, truth in zip((got, *grads), (ref, *expected), strict=True):
+            diff = value.detach().double() - truth.detach()
+            self.assertLess(float(diff.norm() / truth.detach().norm()), 1e-5)
+            self.assertLess(
+                float(diff.abs().max() / truth.detach().abs().max()), 3e-5
+            )
+        for grad in grads[1:]:
+            self.assertEqual(torch.count_nonzero(grad[1:-1]).item(), 0)

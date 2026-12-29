@@ -852,6 +852,7 @@ class JaggedTensorsTest(unittest.TestCase):
         if test_backward:
             dout = torch.randn_like(ref_out) * 0.01
             ref_out.backward(dout)
+            ref_out = ref_out.detach()
             # pyre-ignore
             ref_d_jagged, jagged.grad = jagged.grad.clone(), None
             # pyrefly: ignore [missing-attribute]
@@ -870,26 +871,29 @@ class JaggedTensorsTest(unittest.TestCase):
             bias=bias,
             kernel=real_kernel,
         )
-        torch.testing.assert_close(
-            ref_out,
-            real_out,
-            atol=atol,
-            rtol=rtol,
-        )
+
+        # At 130 x 32768 x 512, torch.isclose temporaries on the entire
+        # jagged tensor can exceed device memory. Check all rows with the
+        # same tolerances. Drop the first output before the next backward.
+        def check_rows(expected: torch.Tensor, actual: torch.Tensor) -> None:
+            self.assertEqual(expected.shape, actual.shape)
+            for ref, result in zip(
+                expected.split(32768), actual.split(32768), strict=True
+            ):
+                torch.testing.assert_close(ref, result, atol=atol, rtol=rtol)
+
+        check_rows(ref_out, real_out)
+        del ref_out
         if test_backward:
             real_out.backward(dout)  # pyre-ignore
+            del real_out, dout
             # pyrefly: ignore [missing-attribute]
             real_d_jagged = jagged.grad.clone()
             # pyrefly: ignore [missing-attribute]
             real_d_dense = dense.grad.clone()
             # pyrefly: ignore [missing-attribute]
             real_d_bias = bias.grad.clone()
-            torch.testing.assert_close(
-                ref_d_jagged,  # pyre-ignore
-                real_d_jagged,
-                atol=atol,
-                rtol=rtol,
-            )
+            check_rows(ref_d_jagged, real_d_jagged)  # pyre-ignore
             torch.testing.assert_close(
                 ref_d_dense,  # pyre-ignore
                 real_d_dense,

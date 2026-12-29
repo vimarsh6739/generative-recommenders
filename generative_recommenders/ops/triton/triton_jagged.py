@@ -420,21 +420,21 @@ def jagged_dense_bmm_broadcast_add_kernel(
     dn_ptrs = Dense + offs_k[:, None] * stride_dk + offs_n[None, :] * stride_dn
 
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    # Address tiles from the two bases. Carrying pointers through this loop
+    # makes VTC save every K tile per program, including on empty grid rows.
     for k in range(0, K, BLOCK_K):
         jg = tl.load(
-            jg_ptrs,
+            jg_ptrs + k,
             # pyre-fixme[16]: `int` has no attribute `__getitem__`.
             mask=(offs_m[:, None] < (seq_len - start_m)) & ((k + offs_k)[None, :] < K),
             other=0.0,
         )
         dn = tl.load(
-            dn_ptrs,
+            dn_ptrs + k.to(tl.int64) * stride_dk,
             mask=((k + offs_k)[:, None] < K) & (offs_n[None, :] < N),
             other=0.0,
         )
         accumulator += tl.dot(jg, dn, allow_tf32=ALLOW_TF32)
-        jg_ptrs += BLOCK_K
-        dn_ptrs += BLOCK_K * stride_dk
 
     if HAS_BIAS:
         if ELEMENTWISE:

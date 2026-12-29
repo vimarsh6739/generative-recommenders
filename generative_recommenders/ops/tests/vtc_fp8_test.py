@@ -230,3 +230,12 @@ class FP8DerivativeTest(unittest.TestCase):
                     compare(value, target * factor)
             for value, copy in zip(saved, copies, strict=True):
                 torch.testing.assert_close(value.float(), copy.float(), rtol=0, atol=0)
+
+    def test_quantize_padded_rows(self):
+        torch.manual_seed(19)
+        raw = torch.randn(31, 64, device="cuda")
+        copy = raw.clone()
+        x = raw[:, :53]
+        quantized, scale = fp8.triton_quantize_fp8_per_row(x)
+        check_storage(quantized, scale, x.double())
+        torch.testing.assert_close(copy, raw, atol=0, rtol=0)

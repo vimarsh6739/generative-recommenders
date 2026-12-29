@@ -44,6 +44,7 @@ def _quantize_fp8_per_row_kernel(  # noqa: TR001
     SCALE,
     D,
     stride_x,
+    stride_out,
     BLOCK_D: tl.constexpr,
     FP8_MAX: tl.constexpr,
     FP8_EPS: tl.constexpr,
@@ -56,7 +57,7 @@ def _quantize_fp8_per_row_kernel(  # noqa: TR001
     inverse_scale = FP8_MAX / row_max
     tl.store(SCALE + row, 1.0 / inverse_scale)
     tl.store(
-        X_FP8 + row.to(tl.int64) * stride_x + cols,
+        X_FP8 + row.to(tl.int64) * stride_out + cols,
         (values * inverse_scale).to(X_FP8.dtype.element_ty),
         mask=mask,
     )
@@ -80,6 +81,7 @@ def triton_quantize_fp8_per_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         scale,
         width,
         x.stride(0),
+        quantized.stride(0),
         BLOCK_D=block_width,
         FP8_MAX=_FP8_MAX,  # pyrefly: ignore [bad-argument-type]
         FP8_EPS=_FP8_EPS,  # pyrefly: ignore [bad-argument-type]

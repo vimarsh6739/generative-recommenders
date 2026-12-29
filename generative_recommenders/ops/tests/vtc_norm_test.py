@@ -104,3 +104,49 @@ class NormTest(unittest.TestCase):
         got = torch.autograd.grad(y, a, seed)
         expected = torch.autograd.grad(ref, a, seed.double())
         torch.testing.assert_close(got, expected)
+
+    def test_weighted(self):
+        self.check_case("weighted", torch.float32)
+        self.check_case("weighted", torch.bfloat16, padded=True)
+        self.check_case("weighted", torch.float32, rows=0)
+
+    def test_swish(self):
+        self.check_case("swish", torch.float32)
+        self.check_case("swish", torch.bfloat16, affine_dtype=torch.bfloat16)
+        self.check_case("traceable", torch.float16)
+
+    def test_unit_scale_partial_sums(self):
+        torch.manual_seed(0)
+        x = torch.randn(1000, 256, device="cuda")
+        w = (torch.rand(256, device="cuda") + 0.5).requires_grad_()
+        b = torch.randn(256, device="cuda")
+        dy = torch.randn_like(x)
+
+        def grad(a):
+            y = ops.triton_layer_norm(a, w, b, 1e-6)
+            return torch.autograd.grad(y, w, dy)[0]
+
+        actual = grad(x)
+        torch.testing.assert_close(actual, grad(x.t().contiguous().t()))
+        ref = torch.nn.functional.layer_norm(
+            x.double(), (256,), w.double(), b.double(), 1e-6
+        )
+        (dw,) = torch.autograd.grad(ref, w, dy.double())
+        torch.testing.assert_close(actual, dw)
+
+    def test_many_affine_partials(self):
+        torch.manual_seed(42)
+        x = torch.randn(8440, 36, dtype=torch.bfloat16, device="cuda")
+        w, b = [
+            torch.empty(36, device="cuda").uniform_(-1, 1).requires_grad_()
+            for _ in range(2)
+        ]
+        out = ops.triton_layer_norm(x, w, b, 1e-6)
+        ref = torch.nn.functional.layer_norm(
+            x.double(), (36,), w.double(), b.double(), 1e-6
+        )
+        for _ in range(8):
+            dy = torch.randn_like(out) * 0.05
+            expected = torch.autograd.grad(ref, (w, b), dy.double(), retain_graph=True)
+            actual = torch.autograd.grad(out, (w, b), dy, retain_graph=True)
+            torch.testing.assert_close(actual, expected)

@@ -17,7 +17,6 @@
 #!/usr/bin/env python3
 
 
-import functools
 import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -41,18 +40,15 @@ from generative_recommenders.ops.utils import (
 
 try:
     # @manual=//triton:triton
-    from triton.language.extra.libdevice import fast_dividef, rsqrt as libdevice_rsqrt
+    from triton.language.extra.libdevice import fast_dividef
 except ImportError:
     try:
         # @manual=//triton:triton
-        from triton.language.extra.cuda.libdevice import (
-            fast_dividef,
-            rsqrt as libdevice_rsqrt,
-        )
+        from triton.language.extra.cuda.libdevice import fast_dividef
     except ImportError:
         # pyre-ignore: Undefined import [21]
         # @manual=//triton:triton
-        from triton.language.math import fast_dividef, rsqrt as libdevice_rsqrt
+        from triton.language.math import fast_dividef
 
 
 def _get_layer_norm_fwd_configs() -> List[triton.Config]:
@@ -263,26 +259,14 @@ def _weighted_layer_norm_fwd(
     w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
     b = tl.load(B + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-    # Create block pointers for X and Y
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
+    tile_r = (start_row + tl.arange(0, BLOCK_N))[:, None]
+    tile_c = tl.arange(0, BLOCK_D)[None, :]
+    tile_mask = (tile_r < N) & (tile_c < D)
+    X_block_ptr = X + tile_r.to(tl.int64) * stride_x + tile_c
 
-    Y_block_ptr = tl.make_block_ptr(
-        base=Y,
-        shape=(N, D),
-        strides=(stride_y, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
+    Y_block_ptr = Y + tile_r.to(tl.int64) * stride_y + tile_c
 
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
+    x_block = tl.load(X_block_ptr, mask=tile_mask, other=0.0).to(
         tl.float32
     )
 
@@ -304,7 +288,7 @@ def _weighted_layer_norm_fwd(
     if COMPUTE_MEAN_AND_RSTD:
         _var = x_mean * x_mean
         var = tl.sum(_var, axis=1) / D
-        rstd = libdevice_rsqrt(var + eps)
+        rstd = tl.rsqrt(var + eps)
         if TRAINING:
             tl.store(Rstd + rows, rstd, row_mask)
     else:
@@ -317,7 +301,7 @@ def _weighted_layer_norm_fwd(
     if IS_SWISH:
         y = tl.sigmoid(y) * x_block
 
-    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), mask=tile_mask)
 
 
 @triton.jit
@@ -832,6 +816,66 @@ def _plain_norm_backward(dy, x, mean, rstd, eps, block_d):
     return dx
 
 
+_weighted_ln_saved = vtc.autodiff(
+    _weighted_layer_norm_fwd.fn,
+    fast_math=True,
+    zeroed_grad_args=("X", "W", "B"),
+    saved_output_args=("Mean", "Rstd"),
+)
+_weighted_ln_combined = vtc.autodiff(
+    _weighted_layer_norm_fwd.fn, fast_math=True, zeroed_grad_args=("X", "W", "B")
+)
+
+
+def _affine_accumulator_dtype(rows):
+    # A long unordered sum of FP32 tile partials can miss the FP32
+    # parameter tolerance (1000 x 256 and 8440 x 36). Only the shared
+    # parameters need wider shadows. Row arithmetic stays in FP32.
+    return torch.float64 if rows >= 256 else torch.float32
+
+
+def _weighted_norm_backward(dy, x, weight, bias, mean, rstd, eps, block_d, swish):
+    n, d = x.shape
+    if not n:
+        return torch.empty_like(x), torch.zeros_like(weight), torch.zeros_like(bias)
+    key = (block_d, swish) if _HIP_FWD_PRUNE else (block_d,)
+    config = _norm_config(
+        _weighted_layer_norm_fwd, key, (x, x, weight, bias, mean, rstd)
+    )
+    acc_type = _affine_accumulator_dtype(n)
+    saved = (
+        config is not None
+        and x.is_contiguous()
+        and weight.dtype == bias.dtype == acc_type
+    )
+    if config is None:
+        config = dict(BLOCK_N=1, num_warps=min(max(block_d // 256, 1), 8))
+    # The primal converts these operands to FP32 at the load.
+    x, dy = x.contiguous(), dy.contiguous()
+    w, b = weight.to(acc_type).contiguous(), bias.to(acc_type).contiguous()
+    dx, dw, db = (torch.zeros_like(t) for t in (x, w, b))
+    reverse = _weighted_ln_saved if saved else _weighted_ln_combined
+    reverse[(triton.cdiv(n, config["BLOCK_N"]),)](
+        vtc.Duplicated(x, dx),
+        vtc.DuplicatedNoNeed.from_seed(dy),
+        vtc.Duplicated(w, dw),
+        vtc.Duplicated(b, db),
+        vtc.Const(mean),
+        vtc.Const(rstd),
+        n,
+        d,
+        eps,
+        x.stride(0),
+        dy.stride(0),
+        IS_SWISH=swish,
+        TRAINING=saved,
+        BLOCK_D=block_d,
+        COMPUTE_MEAN_AND_RSTD=True,
+        **config,
+    )
+    return dx, dw.to(weight.dtype), db.to(bias.dtype)
+
+
 @maybe_register_custom_op(
     "generative_recommenders::triton_weighted_layer_norm_bwd", mutates_args=()
 )
@@ -847,56 +891,9 @@ def _triton_weighted_layer_norm_bwd_impl(
     BLOCK_D: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if learnable:
-        N, D = x.shape
-        dx = torch.empty_like(x)
-        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-        tile_num = max(1, min(sms * 8, N // 4))
-        _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-        _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-        dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-        dbias = torch.empty((D,), dtype=weight.dtype, device=x.device)
-        if N == 0:
-            dweight.zero_()
-            dbias.zero_()
-            return dx, dweight, dbias
-        # pyre-ignore[28]
-        _weighted_layer_norm_bwd_dx[(tile_num,)](
-            dx,
-            dy,
-            _dweight,
-            _dbias,
-            x,
-            weight,
-            bias,
-            mean,
-            rstd,
-            dx.stride(0),
-            dy.stride(0),
-            x.stride(0),
-            D,
-            eps,
-            IS_SWISH=False,
-            N=N,
-            BLOCK_D=BLOCK_D,
+        return _weighted_norm_backward(
+            dy, x, weight, bias, mean, rstd, eps, BLOCK_D, False
         )
-
-        def grid(META):
-            return (triton.cdiv(D, META["BLOCK_D"]),)
-
-        blocks = triton.next_power_of_2(sms * 4)
-        BLOCK_D = triton.next_power_of_2(triton.cdiv(D, blocks))
-        BLOCK_D = min(max(BLOCK_D, 4), 128)
-        _layer_norm_bwd_dwdb[grid](
-            _dweight,
-            _dbias,
-            dweight,
-            dbias,
-            tile_num,
-            D,
-            BLOCK_D=BLOCK_D,
-        )
-
-        return dx, dweight, dbias
     # The custom op uses empty sentinels for absent affine gradients.
     dx = _plain_norm_backward(dy, x, mean, rstd, eps, BLOCK_D)
     return dx, x.new_empty(0), x.new_empty(0)
@@ -925,11 +922,6 @@ def _(
     return dx, dweight, dbias
 
 
-@functools.lru_cache(maxsize=None)
-def _multi_processor_count(device: torch.device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 # A separate op rather than a flag on triton_weighted_layer_norm_bwd, so graphs
 # that call it can never share an FX graph cache entry with graphs that do not.
 @maybe_register_custom_op(
@@ -946,67 +938,7 @@ def _triton_weighted_layer_norm_bwd_large_n_impl(
     eps: float,
     BLOCK_D: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    N, D = x.shape
-    vec = 16 // x.element_size()
-    aligned = all(
-        v % 16 == 0 for v in (D, x.stride(0), dy.stride(0), x.data_ptr(), dy.data_ptr())
-    )
-    contiguous_rows = x.stride(1) == 1 and dy.stride(1) == 1
-    if not (aligned and contiguous_rows and 8 * vec <= BLOCK_D <= 32 * vec):
-        # Otherwise the default kernel can lay a row out differently (across
-        # warps, or in chunks smaller than a 16-byte vector), and dx would no
-        # longer match it bitwise.
-        return _triton_weighted_layer_norm_bwd_impl(
-            dy, x, weight, bias, mean, rstd, True, eps, BLOCK_D
-        )
-    dx = torch.empty_like(x)
-    dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    dbias = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    if N == 0:
-        dweight.zero_()
-        dbias.zero_()
-        return dx, dweight, dbias
-    sms = _multi_processor_count(x.device)
-    # Many more programs than fit at once, so the last wave stays short
-    # whatever occupancy the autotuned config reaches.
-    tile_num = max(1, min(sms * 32, triton.cdiv(N, 64)))
-    _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    # pyre-ignore[28]
-    _weighted_layer_norm_bwd_large_n[(tile_num,)](
-        dx,
-        dy,
-        _dweight,
-        _dbias,
-        x,
-        weight,
-        mean,
-        rstd,
-        dx.stride(0),
-        dy.stride(0),
-        x.stride(0),
-        D,
-        N,
-        N.bit_length(),
-        BLOCK_D=BLOCK_D,
-    )
-
-    def grid(META):
-        return (triton.cdiv(D, META["BLOCK_D"]),)
-
-    blocks = triton.next_power_of_2(sms * 4)
-    dwdb_BLOCK_D = triton.next_power_of_2(triton.cdiv(D, blocks))
-    dwdb_BLOCK_D = min(max(dwdb_BLOCK_D, 4), 128)
-    _layer_norm_bwd_dwdb[grid](
-        _dweight,
-        _dbias,
-        dweight,
-        dbias,
-        tile_num,
-        D,
-        BLOCK_D=dwdb_BLOCK_D,
-    )
-    return dx, dweight, dbias
+    return _weighted_norm_backward(dy, x, weight, bias, mean, rstd, eps, BLOCK_D, False)
 
 
 @_triton_weighted_layer_norm_bwd_large_n_impl.register_fake
@@ -1069,13 +1001,7 @@ def triton_weighted_layer_norm_bwd_large_n(
     eps: float,
     BLOCK_D: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """triton_weighted_layer_norm_bwd for a learnable norm, with dx in
-    multi-warp, pipelined configs autotuned per power-of-two bucket of N.
-    Inputs where the row layout could differ from the default kernel's
-    num_warps=1 configs (unaligned or non-contiguous rows, another BLOCK_D)
-    fall back to the default op, so dx stays bitwise the same; dW/dB sum in a
-    different order.
-    """
+    """The large-row API differentiates the same weighted normalization primal."""
     return _triton_weighted_layer_norm_bwd_large_n_impl(
         dy=dy,
         x=x,
@@ -1877,55 +1803,9 @@ def triton_swish_layer_norm_bwd(
     eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns ``(dx, dweight, dbias)``."""
-    N, D = x.shape
-    dx = torch.empty_like(x)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    tile_num = max(1, min(sms * 8, N // 4))
-    _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    dbias = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    if N == 0:
-        dweight.zero_()
-        dbias.zero_()
-        return dx, dweight, dbias
-    # pyre-ignore[28]
-    _weighted_layer_norm_bwd_dx[(tile_num,)](
-        dx,
-        dy,
-        _dweight,
-        _dbias,
-        x,
-        weight,
-        bias,
-        mean,
-        rstd,
-        dx.stride(0),
-        dy.stride(0),
-        x.stride(0),
-        D,
-        eps,
-        IS_SWISH=True,
-        N=N,
-        BLOCK_D=triton.next_power_of_2(D),
+    return _weighted_norm_backward(
+        dy, x, weight, bias, mean, rstd, eps, triton.next_power_of_2(x.shape[1]), True
     )
-
-    def grid(META):
-        return (triton.cdiv(D, META["BLOCK_D"]),)
-
-    blocks = triton.next_power_of_2(sms * 4)
-    BLOCK_D = triton.next_power_of_2(triton.cdiv(D, blocks))
-    BLOCK_D = min(max(BLOCK_D, 4), 128)
-    _layer_norm_bwd_dwdb[grid](
-        _dweight,
-        _dbias,
-        dweight,
-        dbias,
-        tile_num,
-        D,
-        BLOCK_D=BLOCK_D,
-    )
-    return dx, dweight, dbias
 
 
 @triton_swish_layer_norm_bwd.register_fake
@@ -1971,11 +1851,9 @@ class SwishLayerNormFunction(torch.autograd.Function):
         rstd = torch.empty((N,), dtype=torch.float32, device=x.device)
 
         BLOCK_D = triton.next_power_of_2(D)
-        num_warps = min(max(BLOCK_D // 256, 1), 8)
 
         ctx.save_for_backward(x, weight, bias, mean, rstd)
         ctx.BLOCK_D = BLOCK_D
-        ctx.num_warps = num_warps
         ctx.eps = eps
         if N == 0:
             return y
@@ -2008,56 +1886,9 @@ class SwishLayerNormFunction(torch.autograd.Function):
         ctx, dy: torch.Tensor
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
         x, weight, bias, mean, rstd = ctx.saved_tensors
-        dy = dy if dy.stride(-1) == 1 else dy.contiguous()
-        N, D = x.shape
-        dx = torch.empty_like(x)
-        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-        tile_num = max(1, min(sms * 8, N // 4))
-        _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-        _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-        dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-        dbias = torch.empty((D,), dtype=weight.dtype, device=x.device)
-        if N == 0:
-            dweight.zero_()
-            dbias.zero_()
-            return dx, dweight, dbias, None
-        # pyre-ignore[28]
-        _weighted_layer_norm_bwd_dx[(tile_num,)](
-            dx,
-            dy,
-            _dweight,
-            _dbias,
-            x,
-            weight,
-            bias,
-            mean,
-            rstd,
-            dx.stride(0),
-            dy.stride(0),
-            x.stride(0),
-            D,
-            ctx.eps,
-            IS_SWISH=True,
-            N=N,
-            BLOCK_D=ctx.BLOCK_D,
+        dx, dweight, dbias = _weighted_norm_backward(
+            dy, x, weight, bias, mean, rstd, ctx.eps, ctx.BLOCK_D, True
         )
-
-        def grid(META):
-            return (triton.cdiv(D, META["BLOCK_D"]),)
-
-        blocks = triton.next_power_of_2(sms * 4)
-        BLOCK_D = triton.next_power_of_2(triton.cdiv(D, blocks))
-        BLOCK_D = min(max(BLOCK_D, 4), 128)
-        _layer_norm_bwd_dwdb[grid](
-            _dweight,
-            _dbias,
-            dweight,
-            dbias,
-            tile_num,
-            D,
-            BLOCK_D=BLOCK_D,
-        )
-
         return dx, dweight, dbias, None
 
 

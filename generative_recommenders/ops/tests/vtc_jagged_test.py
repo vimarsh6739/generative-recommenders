@@ -1,0 +1,68 @@
+"""Exercise each jagged packing launch through its public autograd function."""
+
+import unittest
+
+import torch
+from generative_recommenders.ops.triton import triton_jagged as ops
+
+
+def check_vjp(outputs, expected, inputs):
+    for actual, ref in zip(outputs, expected, strict=True):
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    for zero in (False, True):
+        seeds = [torch.zeros_like(x) if zero else torch.randn_like(x) for x in outputs]
+        saved = [x.clone() for x in seeds]
+        got = torch.autograd.grad(outputs, inputs, seeds, retain_graph=True)
+        want = torch.autograd.grad(expected, inputs, seeds, retain_graph=True)
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+        torch.testing.assert_close(seeds, saved, rtol=0, atol=0)
+
+
+def offsets(lengths):
+    return torch.tensor([0, *lengths], device="cuda").cumsum(0)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class JaggedTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(ops.set_split_concat_2d_jagged_multirow_kernel, None)
+        self.addCleanup(ops.set_split_concat_2d_jagged_lb_kernel, False)
+
+    def concat(self, multi=False, prefix=0, lb=False):
+        ops.set_split_concat_2d_jagged_multirow_kernel(multi)
+        ops.set_split_concat_2d_jagged_lb_kernel(lb)
+        for dtype in (torch.float32, torch.bfloat16):
+            for kind in (
+                ["jagged"]
+                if prefix
+                else (["jagged", "replace"] if lb else ["jagged", "replace", "dense"])
+            ):
+                left = [8, 0, 11, 17] if kind != "dense" else [12] * 4
+                right = [4, 0, 3, 16] if not prefix else [4, 3, 3, 16]
+                a = torch.randn(
+                    sum(left), 35, dtype=dtype, device="cuda", requires_grad=True
+                )
+                b = torch.randn(
+                    sum(right), 35, dtype=dtype, device="cuda", requires_grad=True
+                )
+                dense = kind == "dense"
+                replace = kind == "replace"
+                y = ops.triton_concat_2D_jagged(
+                    33,
+                    a.view(4, 12, 35) if dense else a,
+                    b,
+                    None if dense else offsets(left),
+                    offsets(right),
+                    replace,
+                    prefix,
+                )
+                parts = []
+                for x, z in zip(a.split(left), b.split(right), strict=True):
+                    if replace:
+                        parts.extend((x[: len(x) - len(z)], z))
+                    else:
+                        parts.extend((z[:prefix], x, z[prefix:]))
+                check_vjp((y,), (torch.cat(parts),), (a, b))
+
+    def test_concat(self):
+        self.concat()

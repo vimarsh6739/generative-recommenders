@@ -1505,57 +1505,56 @@ def concat_2D_jagged_w_prefix(
         seq_len = seq_len_a
     else:
         seq_len = seq_len_a + seq_len_b
-    if off_n >= seq_len:
-        return
+    # Keep the guard structured when Triton inlines this helper for AD.
+    if off_n < seq_len:
+        offs_d = tl.arange(0, BLOCK_D)
+        if IS_REPLACE:
+            out_seq_start = seq_start_a + off_n
+            out_seq_b_start = seq_len_a - seq_len_b
+        else:
+            out_seq_start = seq_start_a + seq_start_b + off_n
+            out_seq_b_start = seq_len_a + n_prefix_from_B
 
-    offs_d = tl.arange(0, BLOCK_D)
-    if IS_REPLACE:
-        out_seq_start = seq_start_a + off_n
-        out_seq_b_start = seq_len_a - seq_len_b
-    else:
-        out_seq_start = seq_start_a + seq_start_b + off_n
-        out_seq_b_start = seq_len_a + n_prefix_from_B
+        out_ptrs = Out + out_seq_start.to(tl.int64) * stride_od + offs_d
+        d_mask = offs_d < D
 
-    out_ptrs = Out + out_seq_start.to(tl.int64) * stride_od + offs_d
-    d_mask = offs_d < D
+        # Determine whether this position reads from A or B.
+        # Using mask-based loads avoids a pointer phi node (ValuesA vs ValuesB),
+        # which fails on AMD when the inductor applies tt.pointer_range asymmetrically.
+        use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_from_B)
 
-    # Determine whether this position reads from A or B.
-    # Using mask-based loads avoids a pointer phi node (ValuesA vs ValuesB),
-    # which fails on AMD when the inductor applies tt.pointer_range asymmetrically.
-    use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_from_B)
+        # Compute A pointers and load
+        off_a = off_n - n_prefix_from_B
+        if IS_DENSE_A:
+            in_a_ptrs = (
+                ValuesA
+                + off_a.to(tl.int64) * stride_ad
+                + off_z.to(tl.int64) * stride_dense_batch
+                + offs_d
+            )
+        else:
+            in_a_ptrs = ValuesA + (off_a + seq_start_a).to(tl.int64) * stride_ad + offs_d
+        v_a = tl.load(in_a_ptrs, mask=use_a & d_mask, other=0.0)
 
-    # Compute A pointers and load
-    off_a = off_n - n_prefix_from_B
-    if IS_DENSE_A:
-        in_a_ptrs = (
-            ValuesA
-            + off_a.to(tl.int64) * stride_ad
-            + off_z.to(tl.int64) * stride_dense_batch
-            + offs_d
+        # Compute B pointers and load
+        off_b = off_n - out_seq_b_start + n_prefix_from_B
+        off_b = tl.where(
+            off_n < n_prefix_from_B, off_b + out_seq_b_start - n_prefix_from_B, off_b
         )
-    else:
-        in_a_ptrs = ValuesA + (off_a + seq_start_a).to(tl.int64) * stride_ad + offs_d
-    v_a = tl.load(in_a_ptrs, mask=use_a & d_mask, other=0.0)
+        if IS_DENSE_B:
+            in_b_ptrs = (
+                ValuesB
+                + off_b.to(tl.int64) * stride_bd
+                + off_z.to(tl.int64) * stride_dense_batch
+                + offs_d
+            )
+        else:
+            in_b_ptrs = ValuesB + (off_b + seq_start_b).to(tl.int64) * stride_bd + offs_d
+        v_b = tl.load(in_b_ptrs, mask=~use_a & d_mask, other=0.0)
 
-    # Compute B pointers and load
-    off_b = off_n - out_seq_b_start + n_prefix_from_B
-    off_b = tl.where(
-        off_n < n_prefix_from_B, off_b + out_seq_b_start - n_prefix_from_B, off_b
-    )
-    if IS_DENSE_B:
-        in_b_ptrs = (
-            ValuesB
-            + off_b.to(tl.int64) * stride_bd
-            + off_z.to(tl.int64) * stride_dense_batch
-            + offs_d
-        )
-    else:
-        in_b_ptrs = ValuesB + (off_b + seq_start_b).to(tl.int64) * stride_bd + offs_d
-    v_b = tl.load(in_b_ptrs, mask=~use_a & d_mask, other=0.0)
-
-    # Exactly one of v_a, v_b is non-zero due to mutually exclusive masks
-    v = v_a + v_b
-    tl.store(out_ptrs, v, mask=d_mask)
+        # Exactly one of v_a, v_b is non-zero due to mutually exclusive masks
+        v = v_a + v_b
+        tl.store(out_ptrs, v, mask=d_mask)
 
 
 @triton.jit
@@ -1880,6 +1879,41 @@ def _triton_split_2D_jagged_internal(
             )
 
 
+_concat_vjp = vtc.autodiff(
+    concat_2D_jagged, fast_math=True, zeroed_grad_args=("ValuesA", "ValuesB")
+)
+
+
+def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
+    # Normalize strides for paired primal/gradient pointers. In particular,
+    # a dense side arrives with a batch dimension and replace can skip rows.
+    a, b = a.contiguous(), b.contiguous()
+    da, db = torch.zeros_like(a), torch.zeros_like(b)
+    if dy.numel() == 0:
+        return da, db
+    width = dy.size(1)
+    batches = (offsets_b if ctx.is_dense_a else offsets_a).size(0) - 1
+    grid = (ctx.max_seq_len, batches)
+    _concat_vjp[grid](
+        OffsetsA=vtc.Const(offsets_a),
+        ValuesA=vtc.Duplicated(a, da),
+        OffsetsB=vtc.Const(offsets_b),
+        ValuesB=vtc.Duplicated(b, db),
+        Out=vtc.DuplicatedNoNeed.from_seed(dy),
+        D=width,
+        stride_ad=a.stride(-2),
+        stride_bd=b.stride(-2),
+        stride_od=width,
+        BLOCK_D=triton.next_power_of_2(width),
+        DenseSize=ctx.dense_size,
+        stride_dense_batch=ctx.dense_size * width,
+        IS_DENSE_A=ctx.is_dense_a,
+        IS_DENSE_B=ctx.is_dense_b,
+        IS_REPLACE=ctx.is_replace,
+    )
+    return da, db
+
+
 class _Concat2DJaggedFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -1962,7 +1996,8 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
                 BLOCK_D=BLOCK_D,
             )
         ctx.use_lb = use_lb
-        ctx.save_for_backward(offsets_a, offsets_b)
+        ctx.save_for_backward(offsets_a, offsets_b, values_a, values_b)
+        ctx.multirow = _should_use_multirow()
         ctx.max_seq_len = max_seq_len
         ctx.seq_len_a = seq_len_a
         ctx.seq_len_b = seq_len_b
@@ -1978,7 +2013,10 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
     def backward(
         ctx, d_out: torch.Tensor
     ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None]:
-        offsets_a, offsets_b = ctx.saved_tensors
+        offsets_a, offsets_b, a, b = ctx.saved_tensors
+        if not ctx.use_lb and not ctx.multirow and not ctx.n_prefix_from_right:
+            da, db = _concat_backward(ctx, a, b, offsets_a, offsets_b, d_out)
+            return None, da, db, None, None, None, None
         is_dense_a, is_dense_b, is_replace = (
             ctx.is_dense_a,
             ctx.is_dense_b,

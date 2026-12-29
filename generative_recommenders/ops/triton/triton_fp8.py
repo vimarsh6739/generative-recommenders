@@ -25,9 +25,10 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.common import switch_to_contiguous_if_needed
 from generative_recommenders.ops.triton.triton_layer_norm import (
-    triton_weighted_layer_norm_bwd,
+    _affine_accumulator_dtype,
 )
 
 
@@ -117,12 +118,13 @@ def _layer_norm_fp8_quantize_kernel(  # noqa: TR001
     centered = tl.where(mask, x - mean, 0.0)
     variance = tl.sum(centered * centered, axis=0) / D
     rstd = tl.rsqrt(variance + eps)
-    weight = tl.load(WEIGHT + cols, mask=mask).to(tl.float32)
-    bias = tl.load(BIAS + cols, mask=mask).to(tl.float32)
+    weight = tl.load(WEIGHT + cols, mask=mask, other=0.0).to(tl.float32)
+    bias = tl.load(BIAS + cols, mask=mask, other=0.0).to(tl.float32)
     y = centered * rstd * weight + bias
 
-    tl.store(MEAN + row, mean)
-    tl.store(RSTD + row, rstd)
+    if MEAN is not None:
+        tl.store(MEAN + row, mean)
+        tl.store(RSTD + row, rstd)
     if SAVE_Y:
         tl.store(
             Y + row.to(tl.int64) * stride_y + cols,
@@ -130,14 +132,17 @@ def _layer_norm_fp8_quantize_kernel(  # noqa: TR001
             mask=mask,
         )
 
-    row_max = tl.maximum(tl.max(tl.abs(y)), FP8_EPS)
-    inverse_scale = FP8_MAX / row_max
-    tl.store(SCALE + row, 1.0 / inverse_scale)
-    tl.store(
-        Y_FP8 + row.to(tl.int64) * stride_y + cols,
-        (y * inverse_scale).to(Y_FP8.dtype.element_ty),
-        mask=mask,
-    )
+    # Quantization is a passive side output of the training primitive.
+    # Specialize it away only for the full-precision pullback.
+    if Y_FP8 is not None:
+        row_max = tl.maximum(tl.max(tl.abs(y)), FP8_EPS)
+        inverse_scale = FP8_MAX / row_max
+        tl.store(SCALE + row, 1.0 / inverse_scale)
+        tl.store(
+            Y_FP8 + row.to(tl.int64) * stride_y + cols,
+            (y * inverse_scale).to(Y_FP8.dtype.element_ty),
+            mask=mask,
+        )
 
 
 def _layer_norm_fp8_quantize_fwd(
@@ -183,7 +188,9 @@ def _layer_norm_fp8_quantize_fwd(
             width,
             eps,
             x.stride(0),
-            x.stride(0) if not save_y else y_storage.stride(0),
+            # empty_like compacts padded rows. Both outputs use this
+            # layout even when the full-precision store is disabled.
+            y_fp8.stride(0),
             BLOCK_D=block_width,  # pyrefly: ignore [bad-argument-type]
             SAVE_Y=save_y,  # pyrefly: ignore [bad-argument-type]
             FP8_MAX=_FP8_MAX,  # pyrefly: ignore [bad-argument-type]
@@ -191,6 +198,13 @@ def _layer_norm_fp8_quantize_fwd(
             num_warps=num_warps,  # pyrefly: ignore [unexpected-keyword]
         )
     return (y_storage if save_y else None), y_fp8, scale, mean, rstd, block_width
+
+
+_fp8_norm_vjp = vtc.autodiff(
+    _layer_norm_fp8_quantize_kernel,
+    fast_math=True,
+    zeroed_grad_args=("X", "WEIGHT", "BIAS"),
+)
 
 
 class _LayerNormFP8Quantize(torch.autograd.Function):
@@ -204,14 +218,16 @@ class _LayerNormFP8Quantize(torch.autograd.Function):
         eps: float,
         save_y: bool,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
-        y, y_fp8, scale, mean, rstd, block_width = _layer_norm_fp8_quantize_fwd(
+        y, y_fp8, scale, _, _, block_width = _layer_norm_fp8_quantize_fwd(
             x=x,
             weight=weight,
             bias=bias,
             eps=eps,
             save_y=save_y,
         )
-        ctx.save_for_backward(x, weight, bias, mean, rstd)
+        # The quantized store changes specialization, so replay the
+        # statistics from inputs rather than retaining any extra outputs.
+        ctx.save_for_backward(x, weight, bias)
         ctx.eps = eps
         ctx.block_width = block_width
         return y, y_fp8, scale
@@ -220,24 +236,53 @@ class _LayerNormFP8Quantize(torch.autograd.Function):
     # pyrefly: ignore [bad-override]
     def backward(
         ctx,
-        grad_y: torch.Tensor,
+        grad_y: Optional[torch.Tensor],
         grad_y_fp8: Optional[torch.Tensor],
         grad_scale: Optional[torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None]:
-        x, weight, bias, mean, rstd = ctx.saved_tensors
-        grad_x, grad_weight, grad_bias = triton_weighted_layer_norm_bwd(
-            dy=grad_y,
-            x=x,
-            weight=weight,
-            bias=bias,
-            mean=mean,
-            rstd=rstd,
-            learnable=True,
-            eps=ctx.eps,
+    ) -> tuple[
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        None,
+        None,
+    ]:
+        if grad_y is None:
+            # save_y=False exposes only passive quantized data and scales.
+            return None, None, None, None, None
+        x, weight, bias = ctx.saved_tensors
+        rows, width = x.shape
+        if not rows:
+            return (
+                torch.zeros_like(x),
+                torch.zeros_like(weight),
+                torch.zeros_like(bias),
+                None,
+                None,
+            )
+        acc_type = _affine_accumulator_dtype(rows)
+        x, dy = x.contiguous(), grad_y.contiguous()
+        w, b = weight.to(acc_type).contiguous(), bias.to(acc_type).contiguous()
+        dx, dw, db = (torch.zeros_like(t) for t in (x, w, b))
+        _fp8_norm_vjp[(rows,)](
+            vtc.Duplicated(x, dx),
+            vtc.DuplicatedNoNeed.from_seed(dy),
+            None,
+            vtc.Duplicated(w, dw),
+            vtc.Duplicated(b, db),
+            None,
+            None,
+            None,
+            width,
+            ctx.eps,
+            x.stride(0),
+            dy.stride(0),
             BLOCK_D=ctx.block_width,
+            SAVE_Y=True,
+            FP8_MAX=_FP8_MAX,
+            FP8_EPS=_FP8_EPS,
+            num_warps=min(max(ctx.block_width // 256, 1), 8),
         )
-        assert grad_weight is not None and grad_bias is not None
-        return grad_x, grad_weight, grad_bias, None, None
+        return dx, dw.to(weight.dtype), db.to(bias.dtype), None, None
 
 
 def triton_layer_norm_fp8_quantize(

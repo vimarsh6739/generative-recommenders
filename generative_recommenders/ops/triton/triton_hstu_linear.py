@@ -69,9 +69,6 @@ def _get_layer_norm_mul_dropout_fwd_multirow_configs() -> List[triton.Config]:
 
 from generative_recommenders.ops.utils import is_sm100_plus
 
-# @manual=//triton:triton
-from triton.language.extra import libdevice
-
 try:
     # @manual=//triton:triton
     from triton.language.extra.libdevice import fast_dividef
@@ -2580,8 +2577,7 @@ def _helion_ln_mul_dropout_fwd(
     var = tl.sum(x_mean * x_mean, axis=0) * inv_D
 
     # Compute reciprocal standard deviation
-    # pyre-fixme[16]
-    rstd_val = libdevice.rsqrt(var + eps)
+    rstd_val = tl.rsqrt(var + eps)
 
     # Normalize
     y_norm = x_mean * rstd_val
@@ -2643,8 +2639,10 @@ def _helion_ln_mul_dropout_fwd(
         tl.store(y + cols, y_output.to(y.dtype.element_ty), mask=mask)
 
     # Store mean and rstd
-    tl.store(mean + row, mean_val)
-    tl.store(rstd + row, rstd_val)
+    if mean is not None:
+        tl.store(mean + row, mean_val)
+    if rstd is not None:
+        tl.store(rstd + row, rstd_val)
 
 
 def helion_layer_norm_mul_dropout_fwd(
@@ -2900,6 +2898,19 @@ def _helion_ln_mul_dropout_bwd_dwdb(
     tl.store(FINAL_DB + cols, sum_db.to(FINAL_DB.dtype.element_ty), mask=cols < D)
 
 
+_helion_dropout_saved = vtc.autodiff(
+    _helion_ln_mul_dropout_fwd,
+    fast_math=True,
+    zeroed_grad_args=("x", "u", "weight", "bias"),
+    saved_output_args=("mean", "rstd"),
+)
+_helion_dropout_combined = vtc.autodiff(
+    _helion_ln_mul_dropout_fwd,
+    fast_math=True,
+    zeroed_grad_args=("x", "u", "weight", "bias"),
+)
+
+
 def helion_layer_norm_mul_dropout_bwd(
     dy: torch.Tensor,
     x: torch.Tensor,
@@ -2935,68 +2946,41 @@ def helion_layer_norm_mul_dropout_bwd(
             torch.zeros((D,), dtype=weight.dtype, device=x.device),
             y,
         )
-    dx = torch.empty_like(x)
-    du = torch.empty_like(u)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    tile_num = max(1, min(sms * 64, N // 4))
-    _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    dbias = torch.empty((D,), dtype=weight.dtype, device=x.device)
-
-    # pyre-ignore[28]
-    _helion_ln_mul_dropout_bwd_dx_du[(tile_num,)](
-        dx,
-        du,
-        dy,
-        _dweight,
-        _dbias,
-        x,
-        u,
-        y,
-        weight,
-        bias,
-        mean,
-        rstd,
-        dx.stride(0),
-        du.stride(0),
-        dy.stride(0),
-        x.stride(0),
-        u.stride(0),
-        y.stride(0) if compute_y else 0,  # pyre-ignore [16]
-        # pyrefly: ignore [bad-argument-type]
-        D,
+    acc_type = _affine_accumulator_dtype(N)
+    saved = (
+        x.is_contiguous()
+        and u.is_contiguous()
+        and weight.dtype == bias.dtype == acc_type
+    )
+    reverse = _helion_dropout_saved if saved else _helion_dropout_combined
+    x, u, dy = x.contiguous(), u.contiguous(), dy.contiguous()
+    w, b = weight.to(acc_type).contiguous(), bias.to(acc_type).contiguous()
+    dx, du, dw, db = (torch.zeros_like(t) for t in (x, u, w, b))
+    # Use the original one-warp specialization and the public seed.
+    reverse[(N,)](
+        vtc.Duplicated(x, dx),
+        vtc.Duplicated(w, dw),
+        vtc.Duplicated(b, db),
+        vtc.Duplicated(u, du),
+        vtc.Duplicated(y, dy.clone())
+        if compute_y
+        else vtc.DuplicatedNoNeed.from_seed(dy),
+        vtc.Const(mean) if saved else None,
+        vtc.Const(rstd) if saved else None,
         eps,
         seed,
         dropout_ratio,
-        N=N,
-        # pyrefly: ignore [bad-argument-type]
-        SILU_U=silu_u,
-        # pyrefly: ignore [bad-argument-type]
-        BLOCK_D=BLOCK_D,
-        # pyrefly: ignore [bad-argument-type]
-        TRAINING=training,
-        # pyrefly: ignore [bad-argument-type]
+        D,
+        x.stride(0),
+        u.stride(0),
+        dy.stride(0),
+        BLOCK_D,
         CONCAT_UX=concat_ux,
-        # pyrefly: ignore [bad-argument-type]
-        COMPUTE_Y=compute_y,
-        # pyrefly: ignore [unexpected-keyword]
+        SILU_U=silu_u,
+        TRAINING=training,
         num_warps=num_warps,
     )
-
-    blocks = triton.next_power_of_2(sms * 4)
-    BLOCK_D_DWDB = triton.next_power_of_2(triton.cdiv(D, blocks))
-    BLOCK_D_DWDB = min(max(BLOCK_D_DWDB, 4), 128)
-    _helion_ln_mul_dropout_bwd_dwdb[(triton.cdiv(D, BLOCK_D_DWDB),)](
-        _dweight,
-        _dbias,
-        dweight,
-        dbias,
-        tile_num,
-        D,
-        BLOCK_D=BLOCK_D_DWDB,
-    )
-    return dx, du, dweight, dbias, y
+    return dx, du, dw.to(weight.dtype), db.to(bias.dtype), y
 
 
 class HelionLayerNormMulDropoutFunction(torch.autograd.Function):

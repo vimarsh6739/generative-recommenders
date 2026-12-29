@@ -239,3 +239,50 @@ class DropoutTest(unittest.TestCase):
                     check_result(grad, target)
             for t, value in zip((*inputs, dy, mean, rstd), saved, strict=True):
                 torch.testing.assert_close(t, value, atol=0, rtol=0)
+
+    def test_helion_dropout(self):
+        torch.manual_seed(763)
+        for n, d, concat, silu in (
+            (73, 97, False, True),
+            (323, 93, True, True),
+            (43, 128, True, False),
+        ):
+            x, u = [torch.randn(n, d, device="cuda") for _ in range(2)]
+            w, b = [torch.randn(d, device="cuda") for _ in range(2)]
+            inputs = (x, u, w, b)
+            options = dict(
+                eps=1e-6,
+                dropout_ratio=0.375,
+                training=True,
+                silu_u=silu,
+                concat_ux=concat,
+                seed=2**40 + 53,
+            )
+            y, m, r, block, warps, _ = ops.helion_layer_norm_mul_dropout_fwd(
+                *inputs, **options
+            )
+            args = [a.double().requires_grad_() for a in inputs]
+            a, g, p, q = args
+            if silu:
+                g = torch.nn.functional.silu(g)
+            ref = normalized(a, p, q, False, 1e-6) * g
+            if concat:
+                ref = torch.cat((g, a, ref), -1)
+            ref = ref * (y != 0) / 0.625
+            check_result(y, ref)
+            dy = torch.randn(n, 2 * y.shape[1], device="cuda")[:, ::2]
+            before = [a.clone() for a in (*inputs, m, r, dy)]
+            grads = torch.autograd.grad(ref, args, dy.double())
+            *actual, reconstructed = ops.helion_layer_norm_mul_dropout_bwd(
+                dy, *inputs, m, r, block, warps, compute_y=True, **options
+            )
+            check_result(reconstructed, ref)
+            for value, target in zip(actual, grads, strict=True):
+                check_result(value, target)
+            leaves = [t.detach().requires_grad_() for t in inputs]
+            result = ops.helion_norm_mul_dropout(*leaves, **options)
+            checked = torch.autograd.grad(result, leaves, dy)
+            for value, target in zip(checked, grads, strict=True):
+                check_result(value, target)
+            for t, original in zip((*inputs, m, r, dy), before, strict=True):
+                torch.testing.assert_close(t, original, atol=0, rtol=0)

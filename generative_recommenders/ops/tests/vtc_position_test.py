@@ -46,3 +46,50 @@ class PositionTest(unittest.TestCase):
                 )
                 torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-5)
                 torch.testing.assert_close(dy, original, rtol=0, atol=0)
+
+    def test_trace_mixed_precision(self):
+        # Trace before warming the forward tuner. Low precision sequences
+        # must not narrow the independent FP32 table gradients.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        lengths = torch.tensor([49, 0, 26], device="cuda")
+        offsets = torch.cat((lengths.new_zeros(1), lengths.cumsum(0)))
+        times = torch.arange(75, device="cuda") * 95
+        x = torch.randn(75, 15, device="cuda", dtype=torch.bfloat16)
+        p = torch.randn(14, 15, device="cuda")
+        t = torch.randn(3, 15, device="cuda")
+        dy = torch.randn_like(x)
+
+        def step(x, p, t, offsets, lengths, times, dy):
+            args = [a.detach().requires_grad_() for a in (x, p, t)]
+            y = triton_add_timestamp_positional_embeddings(
+                args[0],
+                offsets,
+                args[1],
+                args[2],
+                times,
+                49,
+                0,
+                lengths,
+                None,
+                False,
+                "sqrt",
+            )
+            return torch.autograd.grad(y, args, dy)
+
+        inputs = x, p, t, offsets, lengths, times, dy
+        traced = make_fx(step, tracing_mode="fake")(*inputs)
+        a, b, c = [z.double().requires_grad_() for z in (x, p, t)]
+        pos, buckets = [], []
+        for size in [49, 26]:
+            for j in range(size):
+                pos.append(min(13, size - j))
+                buckets.append(min(2, int(sqrt(95 * (size - j - 1) / 60))))
+        ref = a + b[pos] + c[buckets]
+        expected = torch.autograd.grad(ref, (a, b, c), dy.double())
+        for fn in (traced, step):
+            grads = fn(*inputs)
+            for actual, want, arg in zip(grads, expected, (x, p, t), strict=True):
+                torch.testing.assert_close(
+                    actual, want.to(arg.dtype), atol=1e-5, rtol=1e-5
+                )

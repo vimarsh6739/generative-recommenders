@@ -403,6 +403,101 @@ _position_vjp = vtc.autodiff(
 )
 
 
+# Like the forward, keep the Triton launch opaque during fake tracing.
+@maybe_register_custom_op(
+    "generative_recommenders::vtc_timestamp_position_backward", mutates_args=()
+)
+def _timestamp_position_backward(
+    d_out: torch.Tensor,
+    x: torch.Tensor,
+    offsets: torch.Tensor,
+    pos: torch.Tensor,
+    ts: torch.Tensor,
+    times: torch.Tensor,
+    lengths: torch.Tensor,
+    targets: Optional[torch.Tensor],
+    ip: torch.Tensor,
+    it: torch.Tensor,
+    max_seq_len: int,
+    max_contextual_seq_len: int,
+    interleave_targets: bool,
+    time_bucket_fn: str,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x = x.contiguous()
+    # Accumulate repeated table entries in FP32 before the final conversion.
+    p = pos.float().contiguous()
+    t = ts.float().contiguous()
+    dx, dp, dt = torch.zeros_like(x), torch.zeros_like(p), torch.zeros_like(t)
+    if x.numel():
+        d = x.shape[1]
+        # The custom op is also called by a traced graph. Look up the
+        # forward tile at execution time, when real tensors are available.
+        tensors = (x, offsets, lengths, pos, ts, x, times, ip, it, targets)
+        key = (
+            autotune_max_seq_len(max_seq_len),
+            *(str(v.dtype) for v in tensors if v is not None),
+        )
+        tuner = _add_timestamp_position_embeddings_kernel
+        tuned = tuner.cache.get(key)
+        config = (tuned if tuned is not None else tuner.configs[0]).all_kwargs()
+        grid = (lengths.shape[0], triton.cdiv(max_seq_len, config["BLOCK_N"]))
+        _position_vjp[grid](
+            SeqEmb=vtc.Duplicated(x, dx),
+            Offsets=vtc.Const(offsets),
+            Lengths=vtc.Const(lengths),
+            PosEmb=vtc.Duplicated(p, dp),
+            TsEmb=vtc.Duplicated(t, dt),
+            Out=vtc.DuplicatedNoNeed.from_seed(d_out),
+            TS=vtc.Const(times.contiguous()),
+            PosInds=vtc.Const(ip),
+            TsInds=vtc.Const(it),
+            NumTargets=vtc.Const(targets),
+            AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(max_seq_len),
+            D=d,
+            num_time_buckets=ts.size(0) - 1,
+            time_bucket_increments=60.0,
+            time_bucket_scale=1.0,
+            time_delta=0,
+            max_contextual_seq_len=max_contextual_seq_len,
+            max_pos_ind=pos.shape[0],
+            stride_sn=d,
+            stride_pn=d,
+            stride_tn=d,
+            stride_on=d,
+            TRAINING=True,
+            HAS_MULTIPLE_TARGETS=targets is not None,
+            INTERLEAVE_TARGETS=interleave_targets,
+            TIME_BUCKET_FN=time_bucket_fn,
+            BLOCK_D=min(64, triton.next_power_of_2(d)),
+            **config,
+        )
+    return dx, dp.to(pos.dtype), dt.to(ts.dtype)
+
+
+@_timestamp_position_backward.register_fake
+def _(
+    d_out: torch.Tensor,
+    x: torch.Tensor,
+    offsets: torch.Tensor,
+    pos: torch.Tensor,
+    ts: torch.Tensor,
+    times: torch.Tensor,
+    lengths: torch.Tensor,
+    targets: Optional[torch.Tensor],
+    ip: torch.Tensor,
+    it: torch.Tensor,
+    max_seq_len: int,
+    max_contextual_seq_len: int,
+    interleave_targets: bool,
+    time_bucket_fn: str,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(pos, memory_format=torch.contiguous_format),
+        torch.empty_like(ts, memory_format=torch.contiguous_format),
+    )
+
+
 class _AddTimestampPositionEmbeddingsFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -450,64 +545,19 @@ class _AddTimestampPositionEmbeddingsFunction(torch.autograd.Function):
         ctx.max_contextual_seq_len = max_contextual_seq_len
         ctx.interleave_targets = interleave_targets
         ctx.time_bucket_fn = time_bucket_fn
-        ctx.config = _add_timestamp_position_embeddings_kernel.best_config
         return out
 
     @staticmethod
     def backward(ctx, d_out):
-        x, offsets, pos, ts, times, lengths, targets, ip, it = ctx.saved_tensors
-        x = x.contiguous()
-        # Accumulate repeated table entries in FP32 before the final conversion.
-        p = pos.float().contiguous()
-        t = ts.float().contiguous()
-        dx, dp, dt = torch.zeros_like(x), torch.zeros_like(p), torch.zeros_like(t)
-        if x.numel():
-            d = x.shape[1]
-            config = ctx.config.all_kwargs()
-            grid = (lengths.shape[0], triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]))
-            _position_vjp[grid](
-                SeqEmb=vtc.Duplicated(x, dx),
-                Offsets=vtc.Const(offsets),
-                Lengths=vtc.Const(lengths),
-                PosEmb=vtc.Duplicated(p, dp),
-                TsEmb=vtc.Duplicated(t, dt),
-                Out=vtc.DuplicatedNoNeed.from_seed(d_out),
-                TS=vtc.Const(times.contiguous()),
-                PosInds=vtc.Const(ip),
-                TsInds=vtc.Const(it),
-                NumTargets=vtc.Const(targets),
-                AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(ctx.max_seq_len),
-                D=d,
-                num_time_buckets=ts.size(0) - 1,
-                time_bucket_increments=60.0,
-                time_bucket_scale=1.0,
-                time_delta=0,
-                max_contextual_seq_len=ctx.max_contextual_seq_len,
-                max_pos_ind=pos.shape[0],
-                stride_sn=d,
-                stride_pn=d,
-                stride_tn=d,
-                stride_on=d,
-                TRAINING=True,
-                HAS_MULTIPLE_TARGETS=targets is not None,
-                INTERLEAVE_TARGETS=ctx.interleave_targets,
-                TIME_BUCKET_FN=ctx.time_bucket_fn,
-                BLOCK_D=min(64, triton.next_power_of_2(d)),
-                **config,
-            )
-        return (
-            dx,
-            None,
-            dp.to(pos.dtype),
-            dt.to(ts.dtype),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+        dx, dp, dt = _timestamp_position_backward(
+            d_out,
+            *ctx.saved_tensors,
+            ctx.max_seq_len,
+            ctx.max_contextual_seq_len,
+            ctx.interleave_targets,
+            ctx.time_bucket_fn,
         )
+        return dx, None, dp, dt, None, None, None, None, None, None, None
 
 
 @torch.jit.unused

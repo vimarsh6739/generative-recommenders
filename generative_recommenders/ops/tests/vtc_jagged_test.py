@@ -243,3 +243,21 @@ class JaggedTest(unittest.TestCase):
             with patch.object(tensor, "is_sm100_plus", return_value=multi):
                 traced = make_fx(step, tracing_mode="fake")(*args)
                 torch.testing.assert_close(traced(*args), expected, atol=0, rtol=0)
+
+    def test_tensor_concat_trace(self):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def step(a, b, oa, ob, dy):
+            a = a.detach().requires_grad_()
+            b = b.detach().requires_grad_()
+            out = tensor.triton_concat_2D_jagged(5, a, b, None, None, oa, ob)
+            return torch.autograd.grad(out, (a, b), dy)
+
+        dy = torch.randn(7, 19, device="cuda")
+        a, b = torch.randn_like(dy[:3]), torch.randn_like(dy[:4])
+        args = a, b, offsets([1, 2]), offsets([1, 3]), dy
+        expected = dy[[0, 2, 3]], dy[[1, 4, 5, 6]]
+        for multi in (False, True):
+            with patch.object(tensor, "is_sm100_plus", return_value=multi):
+                traced = make_fx(step, tracing_mode="fake")(*args)
+                torch.testing.assert_close(traced(*args), expected, atol=0, rtol=0)

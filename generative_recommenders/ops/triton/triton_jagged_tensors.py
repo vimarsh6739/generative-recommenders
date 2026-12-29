@@ -714,41 +714,85 @@ _concat_multi_vjp = vtc.autodiff(
 )
 
 
-def _concat_backward(ctx, dy):
-    oa, ob, a, b = ctx.saved_tensors
+@maybe_register_custom_op(
+    "generative_recommenders::vtc_concat_2D_jagged_bwd", mutates_args=()
+)
+def _vtc_concat_backward(
+    dy: torch.Tensor,
+    oa: Optional[torch.Tensor],
+    ob: Optional[torch.Tensor],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    max_seq_len: int,
+    max_len_a: Optional[int],
+    max_len_b: Optional[int],
+    prefix: int,
+    multirow: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     if not dy.numel():
         return torch.zeros_like(a), torch.zeros_like(b)
     a, da, result_a = _concat_input(a)
     b, db, result_b = _concat_input(b)
     width = dy.size(1)
-    batches = _jagged_batch_size(result_b.size(0), ob, ctx.max_len_b)
-    if ctx.config is None:
+    batches = _jagged_batch_size(result_b.size(0), ob, max_len_b)
+    if not multirow:
         kernel = _concat_single_vjp
-        grid = (ctx.max_seq_len, batches)
+        grid = (max_seq_len, batches)
         config = {}
     else:
         kernel = _concat_multi_vjp
-        config = ctx.config.all_kwargs()
-        grid = (triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]), batches)
+        config = _multirow_config(concat_2D_jagged_multirow, width, a, b, oa, ob, dy)
+        grid = (triton.cdiv(max_seq_len, config["BLOCK_N"]), batches)
     kernel[grid](
         ValuesA=vtc.Duplicated(a, da),
         ValuesB=vtc.Duplicated(b, db),
         OffsetsA=vtc.Const(oa),
         OffsetsB=vtc.Const(ob),
-        MaxLenA=ctx.max_len_a,
-        MaxLenB=ctx.max_len_b,
+        MaxLenA=max_len_a,
+        MaxLenB=max_len_b,
         Out=vtc.DuplicatedNoNeed.from_seed(dy),
         D=width,
         stride_ad=width,
         stride_bd=width,
         stride_od=width,
-        n_prefix_from_B=ctx.n_prefix_from_B,
+        n_prefix_from_B=prefix,
         IS_DENSE_A=oa is None,
         IS_DENSE_B=ob is None,
         BLOCK_D=triton.next_power_of_2(width),
         **config,
     )
     return result_a, result_b
+
+
+@_vtc_concat_backward.register_fake
+def _(
+    dy: torch.Tensor,
+    oa: Optional[torch.Tensor],
+    ob: Optional[torch.Tensor],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    max_seq_len: int,
+    max_len_a: Optional[int],
+    max_len_b: Optional[int],
+    prefix: int,
+    multirow: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(a, memory_format=torch.contiguous_format),
+        torch.empty_like(b, memory_format=torch.contiguous_format),
+    )
+
+
+def _concat_backward(ctx, dy):
+    return _vtc_concat_backward(
+        dy,
+        *ctx.saved_tensors,
+        ctx.max_seq_len,
+        ctx.max_len_a,
+        ctx.max_len_b,
+        ctx.n_prefix_from_B,
+        ctx.multirow,
+    )
 
 
 class _Concat2DJaggedFunction(torch.autograd.Function):
@@ -778,7 +822,7 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
             n_prefix_from_B,
         )
         ctx.save_for_backward(offsets_a, offsets_b, values_a, values_b)
-        ctx.config = concat_2D_jagged_multirow.best_config if is_sm100_plus() else None
+        ctx.multirow = is_sm100_plus()
         ctx.max_seq_len = max_seq_len
         ctx.max_len_a = max_len_a
         ctx.max_len_b = max_len_b
@@ -1072,7 +1116,7 @@ class _Concat2DJaggedMultirowFunction(torch.autograd.Function):
             BLOCK_D=BLOCK_D,
         )
         ctx.save_for_backward(offsets_left, offsets_right, values_left, values_right)
-        ctx.config = concat_2D_jagged_multirow.best_config
+        ctx.multirow = True
         ctx.max_seq_len = max_seq_len
         ctx.max_len_a = max_len_left
         ctx.max_len_b = max_len_right

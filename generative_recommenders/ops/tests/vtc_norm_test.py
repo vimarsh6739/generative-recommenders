@@ -150,3 +150,13 @@ class NormTest(unittest.TestCase):
             expected = torch.autograd.grad(ref, (w, b), dy.double(), retain_graph=True)
             actual = torch.autograd.grad(out, (w, b), dy, retain_graph=True)
             torch.testing.assert_close(actual, expected)
+
+    def test_rms(self):
+        self.check_case("rms", torch.float32)
+        self.check_case("rms", torch.bfloat16, padded=True)
+        self.check_case("rms", torch.float32, rows=0)
+
+    def test_silu(self):
+        self.check_case("silu", torch.float32)
+        self.check_case("silu", torch.float16)
+        self.check_case("silu", torch.bfloat16, affine_dtype=torch.bfloat16)

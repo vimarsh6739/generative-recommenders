@@ -31,8 +31,12 @@ from generative_recommenders.common import (
 from generative_recommenders.ops.layer_norm import rms_norm, RMSNorm
 from generative_recommenders.ops.triton import triton_layer_norm
 from generative_recommenders.ops.utils import is_sm100_plus
-from hammer.ops.triton import utils as hammer_triton_utils
-from hammer.ops.triton.cc.utils import set_triton_cc_version
+try:
+    from hammer.ops.triton import utils as hammer_triton_utils
+    from hammer.ops.triton.cc.utils import set_triton_cc_version
+except ImportError:
+    hammer_triton_utils = None
+    set_triton_cc_version = None
 from hypothesis import given, settings, strategies as st, Verbosity
 
 
@@ -112,6 +116,7 @@ class LayerNormTest(unittest.TestCase):
                         real_kernel=HammerKernel.TRITON,
                     )
 
+    @unittest.skipIf(set_triton_cc_version is None, "requires Hammer TritonCC")
     @unittest.skipIf(*gpu_unavailable)
     # pyre-ignore[56]
     @given(
@@ -458,6 +463,7 @@ class RMSNormAutotuneTest(unittest.TestCase):
 
 
 @unittest.skipIf(*gpu_unavailable)
+@unittest.skipIf(hammer_triton_utils is None, "requires the Hammer autotuner")
 class RMSNormDevModeTest(unittest.TestCase):
     def setUp(self) -> None:
         self.assertEqual(triton_autotune.__module__, "hammer.ops.triton.utils")

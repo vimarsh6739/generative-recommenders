@@ -1142,26 +1142,14 @@ def _weighted_rms_norm_fwd(  # noqa: TR001
     col_mask = cols < D
     w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-    # Create block pointers for X and Y
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
+    tile_r = (start_row + tl.arange(0, BLOCK_N))[:, None]
+    tile_c = tl.arange(0, BLOCK_D)[None, :]
+    tile_mask = (tile_r < N) & (tile_c < D)
+    X_block_ptr = X + tile_r.to(tl.int64) * stride_x + tile_c
 
-    Y_block_ptr = tl.make_block_ptr(
-        base=Y,
-        shape=(N, D),
-        strides=(stride_y, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
+    Y_block_ptr = Y + tile_r.to(tl.int64) * stride_y + tile_c
 
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
+    x_block = tl.load(X_block_ptr, mask=tile_mask, other=0.0).to(
         tl.float32
     )
 
@@ -1181,10 +1169,9 @@ def _weighted_rms_norm_fwd(  # noqa: TR001
     y = y * w[None, :]
 
     if SILU:
-        # pyre-ignore[16]: Module `triton.language.math` has no attribute `fast_dividef`
-        y = fast_dividef(y, 1.0 + tl.exp(-y))
+        y = y / (1.0 + tl.exp(-y))
 
-    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), mask=tile_mask)
 
 
 @triton.jit
@@ -1467,6 +1454,59 @@ def _(
     return y, rstd
 
 
+_rms_saved = vtc.autodiff(
+    _weighted_rms_norm_fwd.fn,
+    fast_math=True,
+    zeroed_grad_args=("X", "W"),
+    saved_output_args=("Rstd",),
+)
+_rms_combined = vtc.autodiff(
+    _weighted_rms_norm_fwd.fn, fast_math=True, zeroed_grad_args=("X", "W")
+)
+_rms_accumulate = vtc.autodiff(
+    _weighted_rms_norm_fwd.fn, fast_math=True, zeroed_grad_args=("X",)
+)
+
+
+def _rms_backward(dy, x, weight, dw, rstd, eps, block_d, silu, *, accumulate=False):
+    n, d = x.shape
+    if not n:
+        return torch.empty_like(x)
+    config = _norm_config(_weighted_rms_norm_fwd, (block_d, silu), (x, x, weight, rstd))
+    saved = (
+        config is not None
+        and not accumulate
+        and x.is_contiguous()
+        and weight.dtype == dw.dtype
+    )
+    if config is None:
+        config = dict(BLOCK_N=1, num_warps=4)
+    x, dy = x.contiguous(), dy.contiguous()
+    dx = torch.zeros_like(x)
+    if saved:
+        reverse = _rms_saved
+    else:
+        # The RMS primal always writes its statistic. For a changed layout
+        # or dtype, recompute into a fresh passive output.
+        reverse = _rms_accumulate if accumulate else _rms_combined
+        rstd = torch.empty_like(rstd)
+    reverse[(triton.cdiv(n, config["BLOCK_N"]),)](
+        vtc.Duplicated(x, dx),
+        vtc.DuplicatedNoNeed.from_seed(dy),
+        vtc.Duplicated(weight.to(dw.dtype).contiguous(), dw),
+        vtc.Const(rstd),
+        n,
+        d,
+        eps,
+        x.stride(0),
+        dy.stride(0),
+        SILU=silu,
+        BLOCK_D=block_d,
+        **config,
+    )
+    return dx
+
+
 @maybe_register_custom_op(
     "generative_recommenders::triton_weighted_rms_norm_bwd", mutates_args=()
 )
@@ -1484,50 +1524,9 @@ def triton_weighted_rms_norm_bwd(
     Returns (dx, dweight). RMSNorm has no bias, so there is no dbias: the
     caller must return None for the bias grad.
     """
-    dy = dy if dy.stride(-1) == 1 else dy.contiguous()
-    N, D = x.shape
-    dx = torch.empty_like(x)
-    dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    if N == 0:
-        dweight.zero_()
-        return dx, dweight
-
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    tile_num = max(1, min(sms * 8, N // 4, 1024))
-    _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-
-    _weighted_rms_norm_bwd[(tile_num,)](
-        dx,
-        dy,
-        _dweight,
-        x,
-        weight,
-        rstd,
-        dx.stride(0),
-        dy.stride(0),
-        x.stride(0),
-        D,
-        eps,
-        N=N,
-        SILU=silu,
-        BLOCK_D=BLOCK_D,
-    )
-
-    def grid(META):
-        return (triton.cdiv(D, META["BLOCK_D"]),)
-
-    blocks = triton.next_power_of_2(sms * 4)
-    dwdb_BLOCK_D = triton.next_power_of_2(triton.cdiv(D, blocks))
-    dwdb_BLOCK_D = min(max(dwdb_BLOCK_D, 4), 128)
-    _rms_norm_bwd_dwdb[grid](
-        _dweight,
-        dweight,
-        tile_num,
-        D,
-        BLOCK_D=dwdb_BLOCK_D,
-    )
-
-    return dx, dweight
+    dw = torch.zeros_like(weight, dtype=_affine_accumulator_dtype(x.shape[0]))
+    dx = _rms_backward(dy, x, weight, dw, rstd, eps, BLOCK_D, silu)
+    return dx, dw.to(weight.dtype)
 
 
 @triton_weighted_rms_norm_bwd.register_fake
@@ -1621,58 +1620,20 @@ def triton_weighted_rms_norm_bwd_per_head_(
 
     dy and x only need a unit last stride, so dy can be the dq or dk slice of
     a fused projection gradient. Each head's dx goes through one [L, D]
-    scratch buffer before it is copied into dy: writing dx straight over dy
-    would let the autotuner's repeated benchmark launches read an already
-    overwritten dy.
+    scratch buffer before it is copied into dy. The shared weight gradient
+    accumulates across heads before the final dtype conversion.
     """
     assert x.dim() == 3 and dy.shape == x.shape
     assert x.stride(-1) == 1 and dy.stride(-1) == 1
-    L, H, D = x.shape
-    dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    if L == 0:
-        dweight.zero_()
-        return dweight
-
-    BLOCK_D: int = compute_BLOCK_D(x)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    tile_num = max(1, min(sms * 8, L // 4, 1024))
-    # One fp32 partial row per tile per head, reduced once below, so dweight
-    # is rounded to weight.dtype only once.
-    _dweight = torch.empty((H * tile_num, D), dtype=torch.float32, device=x.device)
-    dx = torch.empty((L, D), dtype=dy.dtype, device=dy.device)
-    for h in range(H):
-        _weighted_rms_norm_bwd[(tile_num,)](
-            dx,
-            dy[:, h],
-            _dweight[h * tile_num : (h + 1) * tile_num],
-            x[:, h],
-            weight,
-            rstd[h],
-            dx.stride(0),
-            dy.stride(0),
-            x.stride(0),
-            D,
-            eps,
-            N=L,
-            SILU=False,
-            BLOCK_D=BLOCK_D,
+    dw = torch.zeros_like(weight, dtype=_affine_accumulator_dtype(x.shape[0] * x.shape[1]))
+    block_d = compute_BLOCK_D(x)
+    for h in range(x.shape[1]):
+        dx = _rms_backward(
+            dy[:, h], x[:, h], weight, dw, rstd[h], eps, block_d, False,
+            accumulate=h != 0,
         )
         dy[:, h].copy_(dx)
-
-    def grid(META):
-        return (triton.cdiv(D, META["BLOCK_D"]),)
-
-    blocks = triton.next_power_of_2(sms * 4)
-    dwdb_BLOCK_D = triton.next_power_of_2(triton.cdiv(D, blocks))
-    dwdb_BLOCK_D = min(max(dwdb_BLOCK_D, 4), 128)
-    _rms_norm_bwd_dwdb[grid](
-        _dweight,
-        dweight,
-        H * tile_num,
-        D,
-        BLOCK_D=dwdb_BLOCK_D,
-    )
-    return dweight
+    return dw.to(weight.dtype)
 
 
 @triton_weighted_rms_norm_bwd_per_head_.register_fake

@@ -1908,6 +1908,7 @@ def _addmm_fwd_static(
     K: tl.constexpr,
     BROADCAST_Y: tl.constexpr,
     ALLOW_TF32: tl.constexpr,
+    BLOCK_N: tl.constexpr = 64,
 ):
     _addmm_primal(
         x_ptr,
@@ -1926,7 +1927,7 @@ def _addmm_fwd_static(
         N,
         1,
         BLOCK_M=32,
-        BLOCK_N=64,
+        BLOCK_N=BLOCK_N,
         BLOCK_K=32,
         GROUP_M=8,
         ALLOW_TF32=ALLOW_TF32,
@@ -1935,11 +1936,21 @@ def _addmm_fwd_static(
     )
 
 
-_addmm_vjp = vtc.autodiff(
-    _addmm_fwd_static,
-    fast_math=True,
-    zeroed_grad_args=("x_ptr", "w_ptr", "y_ptr"),
-)
+@functools.lru_cache(maxsize=None)
+def _addmm_vjp(active=(True, True, True)):
+    names = ("x_ptr", "w_ptr", "y_ptr")
+    return vtc.autodiff(
+        _addmm_fwd_static,
+        fast_math=True,
+        zeroed_grad_args=tuple(name for name, take in zip(names, active) if take),
+    )
+
+
+def _bind_mm_input(tensor, active):
+    if not active:
+        return vtc.Const(tensor), None
+    grad = torch.zeros_like(tensor)
+    return vtc.Duplicated(tensor, grad), grad
 
 
 def _launch_addmm_vjp(
@@ -1950,6 +1961,8 @@ def _launch_addmm_vjp(
     dz,
     is_y_1d,
     allow_tf32,
+    active=(True, True, True),
+    block_n=64,
 ):
     m, k = x.shape
     n = w.shape[1]
@@ -1959,7 +1972,9 @@ def _launch_addmm_vjp(
     if y is None:
         y = dz.new_zeros((n,) if is_y_1d else (m, n))
     if m == 0 or n == 0:
-        return torch.zeros_like(x), torch.zeros_like(w), torch.zeros_like(y)
+        return tuple(
+            torch.zeros_like(t) if need else None for t, need in zip((x, w, y), active)
+        )
 
     # Different tiles contribute to the same input. Accumulate in FP32
     # before the final conversion, including for the broadcast bias.
@@ -1969,12 +1984,14 @@ def _launch_addmm_vjp(
         # for the omitted-output check and slice off the dummy storage.
         x32 = x32.new_zeros(m, 1)
         w32 = w32.new_zeros(1, n)
-    dx, dw, dy = (torch.zeros_like(a) for a in (x32, w32, y32))
-    grid = (triton.cdiv(m, 32), triton.cdiv(n, 64))
+    a, dx = _bind_mm_input(x32, active[0])
+    b, dw = _bind_mm_input(w32, active[1])
+    c, dy = _bind_mm_input(y32, active[2])
+    grid = (triton.cdiv(m, 32), triton.cdiv(n, block_n))
     reverse[grid](
-        vtc.Duplicated(x32, dx),
-        vtc.Duplicated(w32, dw),
-        vtc.Duplicated(y32, dy),
+        a,
+        b,
+        c,
         vtc.DuplicatedNoNeed.from_seed(dz.contiguous()),
         m,
         n,
@@ -1983,8 +2000,13 @@ def _launch_addmm_vjp(
         allow_tf32,
         num_warps=4,
         num_stages=2,
+        **({"BLOCK_N": block_n} if block_n != 64 else {}),
     )
-    return dx[:, :k].to(x.dtype), dw[:k].to(w.dtype), dy.to(y.dtype)
+    return (
+        dx[:, :k].to(x.dtype) if dx is not None else None,
+        dw[:k].to(w.dtype) if dw is not None else None,
+        dy.to(y.dtype) if dy is not None else None,
+    )
 
 
 def triton_addmm_bwd(
@@ -1996,7 +2018,7 @@ def triton_addmm_bwd(
     allow_tf32: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _launch_addmm_vjp(
-        _addmm_vjp,
+        _addmm_vjp(),
         x,
         w,
         y,

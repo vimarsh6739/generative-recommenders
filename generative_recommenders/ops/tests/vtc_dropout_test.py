@@ -286,3 +286,88 @@ class DropoutTest(unittest.TestCase):
                 check_result(value, target)
             for t, original in zip((*inputs, m, r, dy), before, strict=True):
                 torch.testing.assert_close(t, original, atol=0, rtol=0)
+
+    def test_projection_with_and_without_saved_y(self):
+        torch.manual_seed(197)
+        n, d, output = 71, 61, 39
+
+        def rand(*shape):
+            return torch.randn(*shape, device="cuda", requires_grad=True)
+
+        inputs = (
+            rand(n, d),
+            rand(n, d),
+            rand(n, output),
+            rand(d),
+            rand(d),
+            rand(3 * d, output),
+        )
+        options = dict(
+            eps=1.0e-6,
+            training=True,
+            dropout_ratio=0.375,
+            seed=73,
+            silu_u=True,
+            concat_u=True,
+            concat_x=True,
+            mul_u_activation_type="sigmoid",
+        )
+        x, u, residual, w, b, proj = inputs
+        saved_y, *_ = ops.triton_layer_norm_mul_dropout_fwd(
+            x.detach(), u.detach(), w.detach(), b.detach(), **options
+        )
+        leaves = [t.detach().double().requires_grad_() for t in inputs]
+        a, g, r, p, c, weight = leaves
+        z = normalized(a, p, c, False, 1.0e-6)
+        y = apply_gate(a, g, z, True, True, "sigmoid", True) * (saved_y != 0) / 0.625
+        value = r + y @ weight
+        seed = torch.randn(output, n, device="cuda").t()
+        expected = torch.autograd.grad(value, leaves, seed.double())
+        copies = [t.detach().clone() for t in (*inputs, seed)]
+        for replay in (True, False):
+            actual = ops.triton_hstu_compute_output(
+                *inputs, recompute_y_in_backward=replay, **options
+            )
+            check_result(actual, value)
+            for factor in (1, 0, 1):
+                with patch.object(
+                    torch,
+                    "mm",
+                    side_effect=AssertionError("unexpected projection backward"),
+                ):
+                    grads = torch.autograd.grad(
+                        actual,
+                        inputs,
+                        seed if factor else torch.zeros_like(seed),
+                        retain_graph=True,
+                    )
+                for got, want in zip(grads, expected, strict=True):
+                    check_result(got, want * factor)
+            for t, before in zip((*inputs, seed), copies, strict=True):
+                torch.testing.assert_close(t, before, rtol=0, atol=0)
+
+    def test_bf16_projection_cancellation(self):
+        # Use the upstream tolerances on both paths where rounding dY
+        # on the other side of a BF16 midpoint amplified cancellation.
+        from generative_recommenders.ops.tests.hstu_compute_test import (
+            HammerKernel,
+            HSTUComputeTest,
+        )
+
+        for group in (True, False):
+            HSTUComputeTest()._test_compute_output(
+                N=1000,
+                D=128,
+                L=512,
+                concat_u=True,
+                concat_x=True,
+                mul_u_activation_type="silu",
+                group_norm=group,
+                num_heads=4,
+                training=False,
+                recompute_y_in_backward=True,
+                dtype=torch.bfloat16,
+                test_backward=True,
+                ref_kernel=HammerKernel.PYTORCH,
+                opt_kernel=HammerKernel.TRITON,
+            )

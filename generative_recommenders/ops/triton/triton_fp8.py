@@ -58,11 +58,17 @@ def _quantize_fp8_per_row_kernel(  # noqa: TR001
     row_max = tl.maximum(tl.max(tl.abs(values)), FP8_EPS)
     inverse_scale = FP8_MAX / row_max
     tl.store(SCALE + row, 1.0 / inverse_scale)
-    tl.store(
-        X_FP8 + row.to(tl.int64) * stride_out + cols,
-        (values * inverse_scale).to(X_FP8.dtype.element_ty),
-        mask=mask,
-    )
+    if X_FP8 is not None:
+        tl.store(
+            X_FP8 + row.to(tl.int64) * stride_out + cols,
+            (values * inverse_scale).to(X_FP8.dtype.element_ty),
+            mask=mask,
+        )
+
+
+def _row_quantization_config(width):
+    block_width = triton.next_power_of_2(width)
+    return block_width, min(max(block_width // 256, 1), 8)
 
 
 def triton_quantize_fp8_per_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -75,8 +81,7 @@ def triton_quantize_fp8_per_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     scale = torch.empty((rows,), dtype=torch.float32, device=x.device)
     if rows == 0:
         return quantized, scale
-    block_width = triton.next_power_of_2(width)
-    num_warps = min(max(block_width // 256, 1), 8)
+    block_width, num_warps = _row_quantization_config(width)
     _quantize_fp8_per_row_kernel[(rows,)](
         x,
         quantized,
@@ -90,6 +95,56 @@ def triton_quantize_fp8_per_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         num_warps=num_warps,  # pyrefly: ignore [unexpected-keyword]
     )
     return quantized, scale
+
+
+_row_scale_vjp = vtc.autodiff(
+    _quantize_fp8_per_row_kernel,
+    fast_math=True,
+    zeroed_grad_args=("X",),
+)
+
+
+class _QuantizeWithScaleGrad(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        codes, scale = triton_quantize_fp8_per_row(x)
+        ctx.save_for_backward(x)
+        ctx.mark_non_differentiable(codes)
+        ctx.set_materialize_grads(False)
+        return codes, scale
+
+    @staticmethod
+    def backward(ctx, _dcodes, dscale):
+        if dscale is None:
+            return None
+        (x,) = ctx.saved_tensors
+        x = x.contiguous()
+        dx = torch.zeros_like(x)
+        if x.numel():
+            rows, width = x.shape
+            block, warps = _row_quantization_config(width)
+            # Only the continuous scale has an incoming seed. Specialize
+            # out the unused E4M3 cast and store when replaying the primal.
+            _row_scale_vjp[(rows,)](
+                vtc.Duplicated(x, dx),
+                None,
+                vtc.DuplicatedNoNeed.from_seed(dscale.contiguous()),
+                width,
+                x.stride(0),
+                width,
+                BLOCK_D=block,
+                FP8_MAX=_FP8_MAX,
+                FP8_EPS=_FP8_EPS,
+                num_warps=warps,
+            )
+        return dx
+
+
+def triton_quantize_fp8_per_row_with_scale_grad(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Opt in to the scale VJP. The discrete codes stay non-differentiable."""
+    return _QuantizeWithScaleGrad.apply(x)
 
 
 @triton.jit

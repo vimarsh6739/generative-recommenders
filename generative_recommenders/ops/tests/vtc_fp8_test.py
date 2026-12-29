@@ -250,3 +250,46 @@ class FP8DerivativeTest(unittest.TestCase):
         quantized, scale = fp8.triton_quantize_fp8_per_row(x)
         check_storage(quantized, scale, x.double())
         torch.testing.assert_close(copy, raw, atol=0, rtol=0)
+
+    def test_row_scale_vjp(self):
+        torch.manual_seed(711)
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            for width in (75, 513):
+                with self.subTest(dtype=dtype, width=width):
+                    raw = torch.randn(31, width + 2, device="cuda", dtype=dtype)
+                    raw[0].zero_()
+                    raw[1, 2], raw[1, width - 1] = 8, -8
+                    before = raw.clone()
+                    x = raw[:, :width].requires_grad_()
+                    ref = x.detach().double().requires_grad_()
+                    expected = ref.abs().amax(1).clamp_min(1e-12) / 448.0
+                    codes, scale = fp8.triton_quantize_fp8_per_row_with_scale_grad(x)
+                    self.assertFalse(codes.requires_grad)
+                    self.assertFalse(
+                        fp8.triton_quantize_fp8_per_row(x)[1].requires_grad
+                    )
+                    compare(scale, expected)
+                    saved = codes.view(torch.uint8).clone()
+                    seeds = torch.randn(len(x), 3, device="cuda")
+                    original = seeds.clone()
+                    for seed in (seeds[:, 0], torch.zeros_like(scale), seeds[:, 1]):
+                        (want,) = torch.autograd.grad(
+                            expected, ref, seed.double(), retain_graph=True
+                        )
+                        (got,) = torch.autograd.grad(scale, x, seed, retain_graph=True)
+                        limit = {
+                            torch.float32: 1e-5,
+                            torch.bfloat16: 0.008,
+                            torch.float16: 0.002,
+                        }[dtype]
+                        self.assertLessEqual(
+                            (got - want).norm().item(), limit * want.norm().item()
+                        )
+                        self.assertFalse(got[0].count_nonzero())
+                    torch.testing.assert_close(raw, before, rtol=0, atol=0)
+                    torch.testing.assert_close(seeds, original, rtol=0, atol=0)
+                    torch.testing.assert_close(codes.view(torch.uint8), saved)
+
+        empty = torch.empty(0, 63, device="cuda", requires_grad=True)
+        _, scale = fp8.triton_quantize_fp8_per_row_with_scale_grad(empty)
+        self.assertEqual(torch.autograd.grad(scale.sum(), empty)[0].shape, empty.shape)

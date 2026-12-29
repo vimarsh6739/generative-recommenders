@@ -16,6 +16,7 @@
 
 # pyre-unsafe
 
+from functools import lru_cache
 from typing import List
 
 import torch
@@ -25,6 +26,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.common import triton_autotune
 from generative_recommenders.ops.utils import is_sm100_plus
 
@@ -696,7 +698,7 @@ def _swiglu_fwd_kernel(
     tl.store(out_ptrs, result, mask=mask_m & mask_n)
 
 
-def triton_swiglu_fwd(
+def _swiglu_forward(
     x: torch.Tensor,
     w_gate: torch.Tensor,
     w_up: torch.Tensor,
@@ -755,6 +757,119 @@ def triton_swiglu_fwd(
         ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
     )
     return out
+
+
+_swiglu_primal = _swiglu_fwd_kernel.fn
+
+
+@triton.jit
+def _swiglu_fwd_kernel_static(
+    x,
+    gate,
+    up,
+    out,
+    m,
+    n,
+    k: tl.constexpr,
+    m_block,
+    ALLOW_TF32: tl.constexpr,
+):
+    # Preserve the original forward tuner. Only reverse needs the reduction
+    # bound at specialization time. The host supplies compact K x N weights.
+    _swiglu_primal(
+        x,
+        gate,
+        up,
+        out,
+        m,
+        n,
+        k,
+        m_block,
+        k,
+        1,
+        n,
+        1,
+        n,
+        1,
+        n,
+        1,
+        BLOCK_M=32,
+        BLOCK_N=32,
+        BLOCK_K=32,
+        GROUP_M=8,
+        ALLOW_TF32=ALLOW_TF32,
+    )
+
+
+@lru_cache(maxsize=None)
+def _swiglu_vjp(active):
+    names = ("x", "gate", "up")
+    return vtc.autodiff(
+        _swiglu_fwd_kernel_static,
+        fast_math=True,
+        zeroed_grad_args=tuple(name for name, need in zip(names, active) if need),
+    )
+
+
+class _SwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, gate, up):
+        ctx.save_for_backward(x, gate, up)
+        ctx.allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+        return _swiglu_forward(x, gate, up)
+
+    @staticmethod
+    def backward(ctx, seed):
+        x, gate, up = ctx.saved_tensors
+        m, k = x.shape
+        n = gate.size(0)
+        active = ctx.needs_input_grad
+        if not m or not n or not k:
+            return tuple(
+                torch.zeros_like(t) if need else None
+                for t, need in zip((x, gate, up), active)
+            )
+        # Tile contributions meet on all three operands. Accumulate those
+        # contributions in FP32 before restoring the calling convention.
+        args, grads = [], []
+        for tensor, need in zip((x, gate.t(), up.t()), active):
+            t = tensor.float().contiguous()
+            if need:
+                shadow = torch.zeros_like(t)
+                args.append(vtc.Duplicated(t, shadow))
+                grads.append(shadow)
+            else:
+                args.append(vtc.Const(t))
+                grads.append(None)
+        grid = (triton.cdiv(m, 32) * triton.cdiv(n, 32),)
+        _swiglu_vjp(active)[grid](
+            *args,
+            vtc.DuplicatedNoNeed.from_seed(seed.float().contiguous()),
+            m,
+            n,
+            k,
+            triton.next_power_of_2(m),
+            ctx.allow_tf32,
+            num_warps=4,
+            num_stages=2,
+        )
+        dx, dg, du = grads
+        return (
+            dx.to(x.dtype) if dx is not None else None,
+            dg.t().to(gate.dtype) if dg is not None else None,
+            du.t().to(up.dtype) if du is not None else None,
+        )
+
+
+def triton_swiglu_fwd(
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+) -> torch.Tensor:
+    """Run the ordinary fused SwiGLU launch, with a VTC pullback for training."""
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (x, w_gate, w_up)):
+        return _SwiGLU.apply(x, w_gate, w_up)
+    return _swiglu_forward(x, w_gate, w_up)
 
 
 def triton_swiglu(

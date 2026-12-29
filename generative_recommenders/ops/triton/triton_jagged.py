@@ -39,7 +39,8 @@ from generative_recommenders.common import (
 from generative_recommenders.ops.triton.triton_jagged_lb import (
     triton_concat_lb_vjp,
     triton_concat_2D_jagged_jagged_lb_fwd,
-    triton_split_2D_jagged_jagged_lb_bwd,
+    _split_seed,
+    triton_split_lb_vjp,
     triton_split_2D_jagged_jagged_lb_fwd,
 )
 from generative_recommenders.ops.utils import is_sm90, is_sm90_plus
@@ -2114,14 +2115,6 @@ _split_vjp = vtc.autodiff(
 )
 
 
-def _split_seed(seed):
-    # VTC checks storage ranges for all pointer arguments. An empty side has
-    # no valid rows, but still needs a non-null address for masked stores.
-    if not seed.numel():
-        seed = seed.new_zeros(1)
-    return vtc.DuplicatedNoNeed.from_seed(seed)
-
-
 _split_prefix_vjp = vtc.autodiff(
     split_2D_jagged_jagged_w_prefix, fast_math=True, zeroed_grad_args=("JaggedIn",)
 )
@@ -2324,15 +2317,7 @@ class _Split2DJaggedFunction(torch.autograd.Function):
     ) -> Tuple[torch.Tensor, None, None, None, None, None, None, None, None, None]:
         offsets_a, offsets_b, values = ctx.saved_tensors
         if ctx.use_lb:
-            dx = torch.empty_like(values, memory_format=torch.contiguous_format)
-            triton_split_2D_jagged_jagged_lb_bwd(
-                d_values_a=d_values[0],
-                d_values_b=d_values[1],
-                offsets_a=offsets_a,
-                offsets_b=offsets_b,
-                d_values=dx,
-                skip_left=ctx.skip_left,
-            )
+            dx = triton_split_lb_vjp(values, offsets_a, offsets_b, *d_values)
         else:
             dx = _split_backward(ctx, values, offsets_a, offsets_b, *d_values)
         return dx, None, None, None, None, None, None, None, None, None

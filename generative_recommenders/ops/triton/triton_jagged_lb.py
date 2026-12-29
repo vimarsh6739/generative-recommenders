@@ -510,6 +510,38 @@ def triton_concat_2D_jagged_jagged_lb_bwd(
         d_values_a.zero_()
         d_values_b.zero_()
         return
+    _launch_split(d_out, offsets_a, offsets_b, d_values_a, d_values_b, is_replace)
+
+
+def _split_seed(seed):
+    # VTC checks storage ranges for all pointer arguments. An empty side has
+    # no valid rows, but still needs a non-null address for masked stores.
+    if not seed.numel():
+        seed = seed.new_zeros(1)
+    return vtc.DuplicatedNoNeed.from_seed(seed)
+
+
+_split_lb_vjp = vtc.autodiff(
+    _concat_2D_jagged_jagged_lb_bwd,
+    fast_math=True,
+    zeroed_grad_args=("Grad",),
+)
+
+
+def triton_split_lb_vjp(x, oa, ob, da, db):
+    x = x.contiguous()
+    dx = torch.zeros_like(x)
+    if (da.numel() or db.numel()) and oa.numel() > 1:
+        _launch_split(x, oa, ob, da, db, False, dx)
+    return dx
+
+
+def _launch_split(
+    d_out, offsets_a, offsets_b, d_values_a, d_values_b, is_replace, dx=None
+):
+    na, d = d_values_a.shape
+    nb = d_values_b.size(0)
+    num_batch = offsets_a.size(0) - 1
     block_d = 1 << (d - 1).bit_length()
     if block_d <= 64 and not torch.compiler.is_compiling():
         cand_n = min(512, 8192 // block_d)
@@ -526,12 +558,21 @@ def triton_concat_2D_jagged_jagged_lb_bwd(
     # tl.multiple_of is valid for any input stride.
     align_mask = int(stride_gr) | 16
     grid = ((na + block_n - 1) // block_n + (nb + block_n - 1) // block_n,)
-    _concat_2D_jagged_jagged_lb_bwd[grid](
-        d_out,
-        offsets_a,
-        offsets_b,
-        d_values_a,
-        d_values_b,
+    if dx is None:
+        kernel = _concat_2D_jagged_jagged_lb_bwd
+        args = d_out, offsets_a, offsets_b, d_values_a, d_values_b
+    else:
+        kernel = _split_lb_vjp
+        # Keep the logical lengths for the grid. Empty sides have no programs.
+        args = (
+            vtc.Duplicated(d_out, dx),
+            vtc.Const(offsets_a),
+            vtc.Const(offsets_b),
+            _split_seed(d_values_a),
+            _split_seed(d_values_b),
+        )
+    kernel[grid](
+        *args,
         na,
         nb,
         num_batch,

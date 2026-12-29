@@ -150,3 +150,6 @@ class JaggedTest(unittest.TestCase):
 
     def test_split_prefix_multi(self):
         self.split(multi=True, prefix=2)
+
+    def test_split_lb(self):
+        self.split(lb=True)

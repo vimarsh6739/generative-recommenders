@@ -56,3 +56,29 @@ class AddmmTest(unittest.TestCase):
     def test_empty(self):
         self.check_mm(generic, torch.float32, True, m=0)
         self.check_mm(generic, torch.float32, True, k=0)
+
+    def test_aot_training(self):
+        from generative_recommenders.ops.triton_aot import triton_addmm as aot
+
+        self.check_mm(aot, torch.bfloat16, True)
+        self.check_mm(aot, torch.float16, False)
+
+    def test_aot_tf32(self):
+        from generative_recommenders.ops.triton_aot import triton_addmm as aot
+
+        # The training API defaults to TF32 in the primal even when the
+        # two historical torch.mm calls would use IEEE FP32 in reverse.
+        torch.manual_seed(73)
+        x, w, b = [
+            torch.randn(s, device="cuda", requires_grad=True)
+            for s in ((83, 99), (99, 127), (127,))
+        ]
+        out = aot.triton_addmm(b, x, w)
+        original = aot._triton_aot_addmm_fwd(x, w, b, allow_tf32=True)
+        torch.testing.assert_close(out, original, atol=0, rtol=0)
+        dz = torch.randn_like(out)
+        ref = x.double() @ w.double() + b.double()
+        target = torch.autograd.grad(ref, (x, w, b), dz.double())
+        got = torch.autograd.grad(out, (x, w, b), dz)
+        for actual, want in zip(got, target, strict=True):
+            self.assertLess(float((actual - want).norm() / want.norm()), 1e-5)

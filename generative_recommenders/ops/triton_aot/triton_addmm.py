@@ -25,7 +25,7 @@
 #!/usr/bin/env python3
 
 
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 
 import torch
 
@@ -34,11 +34,13 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.common import (
     BACKEND_ALLOW_TF32,
     cdiv,
     should_trigger_eager_impl,
 )
+from generative_recommenders.ops.triton.triton_addmm import _launch_addmm_vjp
 from generative_recommenders.ops.triton_aot.types import triton_aot
 
 
@@ -288,20 +290,72 @@ def _triton_aot_addmm_fwd_maybe_eager(
         return _triton_aot_addmm_fwd(x, w, y)
 
 
+# Bind the K loop bound for reverse without changing the primal signature,
+# layout choices or autotuning. The reverse of a large tuned tile can
+# exceed the shared-memory budget, so use a fixed 32 x 64 x 32 schedule.
+_addmm_primal = _addmm_fwd.fn.fn
+
+
+@triton.jit
+def _addmm_fwd_static(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    z_ptr,
+    M,
+    N,
+    K: tl.constexpr,
+    BROADCAST_Y: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
+):
+    _addmm_primal(
+        x_ptr,
+        w_ptr,
+        y_ptr,
+        z_ptr,
+        M,
+        N,
+        K,
+        K,
+        1,
+        N,
+        1,
+        0 if BROADCAST_Y else N,
+        1,
+        N,
+        1,
+        BLOCK_M=32,
+        BLOCK_N=64,
+        BLOCK_K=32,
+        GROUP_M=8,
+        ALLOW_TF32=ALLOW_TF32,
+        BROADCAST_Y=BROADCAST_Y,
+    )
+
+
+_addmm_vjp = vtc.autodiff(
+    _addmm_fwd_static,
+    fast_math=True,
+    zeroed_grad_args=("x_ptr", "w_ptr", "y_ptr"),
+)
+
+
 def triton_addmm_bwd(
     x: torch.Tensor,
     w: torch.Tensor,
     dz: torch.Tensor,
     is_y_1d: bool,
+    y: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if is_y_1d:
-        dy = torch.sum(dz, dim=0)
-    else:
-        dy = dz
-    dw = torch.mm(x.t(), dz)
-    dx = torch.mm(dz, w.t())
-
-    return dx, dw, dy
+    return _launch_addmm_vjp(
+        _addmm_vjp,
+        x,
+        w,
+        y,
+        dz,
+        is_y_1d,
+        torch.backends.cuda.matmul.allow_tf32,
+    )
 
 
 class _AddMmFunction(torch.autograd.Function):
@@ -313,8 +367,7 @@ class _AddMmFunction(torch.autograd.Function):
         w: torch.Tensor,
         y: torch.Tensor,
     ) -> torch.Tensor:
-        ctx.save_for_backward(x, w)
-        ctx.is_y_1d = y.dim() == 1
+        ctx.save_for_backward(x, w, y)
         return _triton_aot_addmm_fwd(x, w, y)
 
     @staticmethod
@@ -322,8 +375,8 @@ class _AddMmFunction(torch.autograd.Function):
     def backward(
         ctx: Any, dz: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        (x, w) = ctx.saved_tensors
-        return triton_addmm_bwd(x, w, dz, ctx.is_y_1d)
+        x, w, y = ctx.saved_tensors
+        return triton_addmm_bwd(x, w, dz, y.dim() == 1, y)
 
 
 def triton_addmm(

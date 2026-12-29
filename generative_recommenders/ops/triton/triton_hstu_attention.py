@@ -1859,6 +1859,9 @@ def _hstu_attn_fwd_persistent(  # noqa C901
     TMA_DESC_SIZE: tl.constexpr,
     min_full_attn_seq_len,
     HAS_MIN_FULL_ATTN_SEQ_LEN: tl.constexpr,
+    REPLAY_MAX: tl.constexpr = 0,
+    REPLAY_Q: tl.constexpr = None,
+    REPLAY_WAVES: tl.constexpr = 0,
 ):
     n_tile_num = tl.cdiv(MAX_SEQ_LEN, BLOCK_M)
     prog_id = tl.program_id(0)
@@ -1870,54 +1873,56 @@ def _hstu_attn_fwd_persistent(  # noqa C901
     if prog_id < total_tiles % num_progs:
         tiles_per_sm += 1
 
-    tile_idx = prog_id
-    for _ in range(0, tiles_per_sm):
-        pid = (total_tiles - tile_idx - 1) // (Z * H)
-        off_hz = (total_tiles - tile_idx - 1) % (Z * H)
-        off_z = off_hz // H
-        off_h = off_hz % H
-        _hstu_attn_fwd_compute(
-            Q=Q,
-            K=K,
-            V=V,
-            H=H,
-            DimQ=DimQ,
-            DimV=DimV,
-            workspace_ptr=workspace_ptr,
-            seq_offsets=seq_offsets,
-            num_targets=num_targets,
-            Out=Out,
-            stride_qm=stride_qm,
-            stride_qh=stride_qh,
-            stride_kn=stride_kn,
-            stride_kh=stride_kh,
-            stride_vn=stride_vn,
-            stride_vh=stride_vh,
-            stride_om=stride_om,
-            stride_oh=stride_oh,
-            alpha=alpha,
-            MAX_SEQ_LEN=MAX_SEQ_LEN,
-            DeltaSize=DeltaSize,
-            contextual_seq_len=contextual_seq_len,
-            max_attn_len=max_attn_len,
-            min_full_attn_seq_len=min_full_attn_seq_len,
-            off_z=off_z,
-            off_h=off_h,
-            pid=pid,
-            HAS_MULTIPLE_TARGETS=HAS_MULTIPLE_TARGETS,
-            IS_DELTA_Q=IS_DELTA_Q,
-            ALLOW_TF32=ALLOW_TF32,
-            BLOCK_D_Q=BLOCK_D_Q,
-            BLOCK_D_V=BLOCK_D_V,
-            HAS_CONTEXTUAL_SEQ_LEN=HAS_CONTEXTUAL_SEQ_LEN,
-            HAS_MAX_ATTN_LEN=HAS_MAX_ATTN_LEN,
-            HAS_MIN_FULL_ATTN_SEQ_LEN=HAS_MIN_FULL_ATTN_SEQ_LEN,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            ENABLE_TMA=ENABLE_TMA,
-            TMA_DESC_SIZE=TMA_DESC_SIZE,
-        )
-        tile_idx += num_progs
+    for wave in range(0, REPLAY_WAVES if REPLAY_WAVES else tiles_per_sm):
+        if not REPLAY_WAVES or wave < tiles_per_sm:
+            tile_idx = prog_id + wave * num_progs
+            pid = (total_tiles - tile_idx - 1) // (Z * H)
+            off_hz = (total_tiles - tile_idx - 1) % (Z * H)
+            off_z = off_hz // H
+            off_h = off_hz % H
+            _hstu_attn_fwd_compute(
+                Q=Q,
+                K=K,
+                V=V,
+                H=H,
+                DimQ=DimQ,
+                DimV=DimV,
+                workspace_ptr=workspace_ptr,
+                seq_offsets=seq_offsets,
+                num_targets=num_targets,
+                Out=Out,
+                stride_qm=stride_qm,
+                stride_qh=stride_qh,
+                stride_kn=stride_kn,
+                stride_kh=stride_kh,
+                stride_vn=stride_vn,
+                stride_vh=stride_vh,
+                stride_om=stride_om,
+                stride_oh=stride_oh,
+                alpha=alpha,
+                MAX_SEQ_LEN=MAX_SEQ_LEN,
+                DeltaSize=DeltaSize,
+                contextual_seq_len=contextual_seq_len,
+                max_attn_len=max_attn_len,
+                min_full_attn_seq_len=min_full_attn_seq_len,
+                off_z=off_z,
+                off_h=off_h,
+                pid=pid,
+                HAS_MULTIPLE_TARGETS=HAS_MULTIPLE_TARGETS,
+                IS_DELTA_Q=IS_DELTA_Q,
+                ALLOW_TF32=ALLOW_TF32,
+                BLOCK_D_Q=BLOCK_D_Q,
+                BLOCK_D_V=BLOCK_D_V,
+                HAS_CONTEXTUAL_SEQ_LEN=HAS_CONTEXTUAL_SEQ_LEN,
+                HAS_MAX_ATTN_LEN=HAS_MAX_ATTN_LEN,
+                HAS_MIN_FULL_ATTN_SEQ_LEN=HAS_MIN_FULL_ATTN_SEQ_LEN,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                ENABLE_TMA=ENABLE_TMA,
+                TMA_DESC_SIZE=TMA_DESC_SIZE,
+                REPLAY_MAX=REPLAY_MAX,
+                REPLAY_Q=REPLAY_Q,
+            )
 
 
 @triton.jit
@@ -2869,6 +2874,11 @@ _attention_vjp = vtc.autodiff(
 )
 
 
+_persistent_attention_vjp = vtc.autodiff(
+    _hstu_attn_fwd_persistent.fn, fast_math=True, zeroed_grad_args=("Q", "K", "V")
+)
+
+
 def _attention_backward(
     reverse,
     dout,
@@ -2919,6 +2929,13 @@ def _attention_backward(
     # partial query tile, including its target-only diagonal.
     block = 16
     grid = (triton.cdiv(N, block), z * heads)
+    schedule = {}
+    if reverse is _persistent_attention_vjp:
+        total = grid[0] * grid[1]
+        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        programs = min(sms, triton.cdiv(total, 2))
+        grid = (programs,)
+        schedule["REPLAY_WAVES"] = triton.cdiv(total, programs)
     reverse[grid](
         Q=vtc.Duplicated(x, dx),
         K=vtc.Duplicated(keys, dk32),
@@ -2971,6 +2988,7 @@ def _attention_backward(
         REPLAY_Q=qtype,
         num_warps=4,
         num_stages=1,
+        **schedule,
     )
     # Preprocessing can supply strided views into one packed allocation.
     dq.copy_(dx)

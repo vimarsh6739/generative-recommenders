@@ -234,3 +234,91 @@ class AttentionTest(unittest.TestCase):
         self.assertEqual(out.shape, args[-1].shape)
         for x, g in zip(args, torch.autograd.grad(out.sum(), args), strict=True):
             self.assertEqual(g.shape, x.shape)
+
+    def test_persistent_partial_wave(self):
+        # Use the real reverse grid. Pad the batch with empty sequences
+        # until five query blocks per head just exceed two full SM waves.
+        # The descending traversal visits the first real sequences last.
+        n, heads, dim, dv = 76, 2, 32, 16
+        sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+        tiles_per_batch = ((n + 15) // 16) * heads
+        batches = max(3, (2 * sms) // tiles_per_batch + 1)
+        lengths = [73, 13, 51] + [0] * (batches - 3)
+        targets = [45, 4, 12] + [0] * (batches - 3)
+        context, window = 3, 11
+        alpha = dim**-0.5
+        offsets = torch.tensor([0, *lengths], device="cuda").cumsum(0)
+        nt = torch.tensor(targets, device="cuda")
+        q, k, v = inputs = tuple(
+            torch.randn(sum(lengths), heads, d, device="cuda") for d in (dim, dim, dv)
+        )
+        oracle_inputs = [a.double().requires_grad_() for a in inputs]
+        expected = reference(*oracle_inputs, n, lengths, targets, context, window, 0)
+        dy = torch.randn_like(v)
+        grads = torch.autograd.grad(expected, oracle_inputs, dy.double())
+        y = torch.empty_like(v)
+        attention._hstu_attn_fwd_persistent.fn[(sms,)](
+            q,
+            k,
+            v,
+            None,
+            None,
+            offsets,
+            nt,
+            y,
+            *q.stride()[:2],
+            *k.stride()[:2],
+            *v.stride()[:2],
+            *y.stride()[:2],
+            alpha,
+            len(lengths),
+            attention.prev_power_of_2(len(lengths)),
+            heads,
+            n,
+            64,
+            dim,
+            dv,
+            0,
+            context,
+            window,
+            HAS_MULTIPLE_TARGETS=True,
+            IS_DELTA_Q=False,
+            ALLOW_TF32=False,
+            BLOCK_D_Q=dim,
+            BLOCK_D_V=dv,
+            BLOCK_M=16,
+            BLOCK_N=16,
+            USE_TLX=False,
+            NUM_BUFFERS=1,
+            NUM_MMA_WARPS_PER_GROUP=1,
+            NUM_MMA_GROUPS=1,
+            HAS_CONTEXTUAL_SEQ_LEN=True,
+            HAS_MAX_ATTN_LEN=True,
+            HAS_SORT_BY_LENGTH_INDICES=False,
+            ENABLE_TMA=False,
+            TMA_DESC_SIZE=128,
+            min_full_attn_seq_len=0,
+            HAS_MIN_FULL_ATTN_SEQ_LEN=False,
+            num_warps=4,
+            num_stages=1,
+        )
+        torch.testing.assert_close(y.double(), expected, atol=2e-6, rtol=1e-5)
+        dest = [torch.full_like(a, 42.0) for a in inputs]
+        attention._attention_backward(
+            attention._persistent_attention_vjp,
+            dy,
+            q,
+            k,
+            v,
+            *dest,
+            offsets,
+            nt,
+            n,
+            alpha,
+            window,
+            context,
+            None,
+            0,
+        )
+        for actual, ref in zip(dest, grads):
+            torch.testing.assert_close(actual.double(), ref, atol=2e-6, rtol=1e-5)

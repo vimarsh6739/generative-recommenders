@@ -226,3 +226,20 @@ class JaggedTest(unittest.TestCase):
 
     def test_tensor_split(self):
         self.tensor_split(False)
+
+    def test_tensor_split_trace(self):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def step(x, oa, ob, da, db):
+            x = x.detach().requires_grad_()
+            outs = tensor.triton_split_2D_jagged(5, x, 3, 4, None, None, oa, ob)
+            return torch.autograd.grad(outs, x, (da, db))[0]
+
+        x = torch.randn(7, 17, device="cuda")
+        da, db = torch.randn_like(x[:3]), torch.randn_like(x[:4])
+        args = x, offsets([1, 2]), offsets([1, 3]), da, db
+        expected = torch.cat((da[:1], db[:1], da[1:], db[1:]))
+        for multi in (False, True):
+            with patch.object(tensor, "is_sm100_plus", return_value=multi):
+                traced = make_fx(step, tracing_mode="fake")(*args)
+                torch.testing.assert_close(traced(*args), expected, atol=0, rtol=0)

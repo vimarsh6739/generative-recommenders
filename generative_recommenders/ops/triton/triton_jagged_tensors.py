@@ -691,6 +691,17 @@ def _split_2D_jagged(
     tl.store(out_ptrs, v, mask=offs_d < D)
 
 
+def _multirow_config(tuner, width, *tensors):
+    # Fake forwards do not tune. At execution, use the config belonging
+    # to this forward, even if another shape ran before its backward.
+    key = (
+        triton.next_power_of_2(width),
+        *(str(t.dtype) for t in tensors if t is not None),
+    )
+    tuned = tuner.cache.get(key)
+    return (tuned if tuned is not None else tuner.configs[0]).all_kwargs()
+
+
 _concat_single_vjp = vtc.autodiff(
     _concat_2D_jagged,
     fast_math=True,
@@ -800,46 +811,95 @@ def _split_output(dy):
     return vtc.Duplicated(torch.empty_like(seed), seed)
 
 
-def _split_backward(ctx, da, db):
-    oa, ob, values = ctx.saved_tensors
+@maybe_register_custom_op(
+    "generative_recommenders::vtc_split_2D_jagged_bwd", mutates_args=()
+)
+def _vtc_split_backward(
+    da: torch.Tensor,
+    db: torch.Tensor,
+    oa: Optional[torch.Tensor],
+    ob: Optional[torch.Tensor],
+    values: torch.Tensor,
+    max_seq_len: int,
+    max_len_a: Optional[int],
+    max_len_b: Optional[int],
+    prefix: int,
+    multirow: bool,
+    skip_left: bool,
+) -> torch.Tensor:
     values = values.contiguous()
     dx = torch.zeros_like(values)
     if not dx.numel():
         return dx
     width = values.size(1)
-    batches = oa.size(0) - 1 if oa is not None else _jagged_batch_size(
-        db.size(0), ob, ctx.max_len_b
+    batches = (
+        oa.size(0) - 1
+        if oa is not None
+        else _jagged_batch_size(db.size(0), ob, max_len_b)
     )
-    if ctx.config is None:
+    if not multirow:
         output = _split_output
         kernel = _split_single_vjp
-        grid = (ctx.max_seq_len, batches)
+        grid = (max_seq_len, batches)
         config = {}
     else:
         output = _split_seed
         kernel = _split_multi_vjp
-        config = ctx.config.all_kwargs()
-        config["SKIP_LEFT"] = ctx.skip_left
-        grid = (triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]), batches)
+        config = _multirow_config(
+            split_2D_jagged_multirow, width, values, oa, ob, da, db
+        )
+        config["SKIP_LEFT"] = skip_left
+        grid = (triton.cdiv(max_seq_len, config["BLOCK_N"]), batches)
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(oa),
         OffsetsB=vtc.Const(ob),
-        MaxLenA=ctx.max_len_a,
-        MaxLenB=ctx.max_len_b,
+        MaxLenA=max_len_a,
+        MaxLenB=max_len_b,
         OutA=output(da),
         OutB=output(db),
         D=width,
         stride_id=width,
         stride_ad=width,
         stride_bd=width,
-        n_prefix_to_B=ctx.n_prefix_to_B,
+        n_prefix_to_B=prefix,
         IS_DENSE_A=oa is None,
         IS_DENSE_B=ob is None,
         BLOCK_D=triton.next_power_of_2(width),
         **config,
     )
     return dx
+
+
+@_vtc_split_backward.register_fake
+def _(
+    da: torch.Tensor,
+    db: torch.Tensor,
+    oa: Optional[torch.Tensor],
+    ob: Optional[torch.Tensor],
+    values: torch.Tensor,
+    max_seq_len: int,
+    max_len_a: Optional[int],
+    max_len_b: Optional[int],
+    prefix: int,
+    multirow: bool,
+    skip_left: bool,
+) -> torch.Tensor:
+    return torch.empty_like(values, memory_format=torch.contiguous_format)
+
+
+def _split_backward(ctx, da, db):
+    return _vtc_split_backward(
+        da,
+        db,
+        *ctx.saved_tensors,
+        ctx.max_seq_len,
+        ctx.max_len_a,
+        ctx.max_len_b,
+        ctx.n_prefix_to_B,
+        ctx.multirow,
+        ctx.skip_left,
+    )
 
 
 class _Split2DJaggedFunction(torch.autograd.Function):
@@ -887,7 +947,7 @@ class _Split2DJaggedFunction(torch.autograd.Function):
             False,
         )
         ctx.save_for_backward(offsets_a, offsets_b, values)
-        ctx.config = split_2D_jagged_multirow.best_config if is_sm100_plus() else None
+        ctx.multirow = is_sm100_plus()
         ctx.skip_left = False
         ctx.max_seq_len = max_seq_len
         ctx.max_len_a = max_len_a
@@ -1106,7 +1166,7 @@ class _Split2DJaggedMultirowFunction(torch.autograd.Function):
         )
 
         ctx.save_for_backward(offsets_left, offsets_right, values)
-        ctx.config = split_2D_jagged_multirow.best_config
+        ctx.multirow = True
         ctx.max_seq_len = max_seq_len
         ctx.max_len_a = max_len_left
         ctx.max_len_b = max_len_right

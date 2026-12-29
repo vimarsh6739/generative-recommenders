@@ -18,6 +18,7 @@
 
 
 import os
+from functools import lru_cache
 from typing import List, Optional, Tuple
 
 import torch
@@ -27,6 +28,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.common import (
     switch_to_contiguous_if_needed,
     triton_autotune,
@@ -36,6 +38,10 @@ from generative_recommenders.ops.triton.triton_fp8 import (
     triton_fp8_rowwise_addmm_fwd,
     triton_hstu_output_fp8_quantize_fwd,
     triton_quantize_fp8_per_row,
+)
+from generative_recommenders.ops.triton.triton_layer_norm import (
+    _affine_accumulator_dtype,
+    _norm_config,
 )
 from generative_recommenders.ops.utils import maybe_register_custom_op
 
@@ -192,32 +198,15 @@ def _ln_mul_dropout_fwd_rng(  # noqa: C901
     block_id = tl.program_id(0)
     start_row = block_id * BLOCK_N
 
-    # Create block pointers for X, U, and Y
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    U_block_ptr = tl.make_block_ptr(
-        base=U,
-        shape=(N, D),
-        strides=(stride_u, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
+    tile_r = (start_row + tl.arange(0, BLOCK_N))[:, None]
+    tile_c = tl.arange(0, BLOCK_D)[None, :]
+    tile_mask = (tile_r < N) & (tile_c < D)
+    X_block_ptr = X + tile_r.to(tl.int64) * stride_x + tile_c
+    U_block_ptr = U + tile_r.to(tl.int64) * stride_u + tile_c
 
     # Load data blocks
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-        tl.float32
-    )
-    u_block = tl.load(U_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-        tl.float32
-    )
+    x_block = tl.load(X_block_ptr, mask=tile_mask, other=0.0).to(tl.float32)
+    u_block = tl.load(U_block_ptr, mask=tile_mask, other=0.0).to(tl.float32)
 
     cols = tl.arange(0, BLOCK_D)
     col_mask = cols < D
@@ -232,20 +221,22 @@ def _ln_mul_dropout_fwd_rng(  # noqa: C901
     if IS_RMS_NORM:
         # RMSNorm normalizes by the root mean square of x itself, so there is
         # no mean to subtract and nothing to store in Mean. The load above used
-        # padding_option="zero", so out-of-range lanes are already 0 and fall
+        # zero padding, so out-of-range lanes are already 0 and fall
         # out of the variance sum on their own. LayerNorm still needs the mask
         # below: subtracting the mean leaves -mean in those lanes.
         x_mean = x_block
     else:
         mean = tl.sum(x_block, axis=1) * inv_D
-        tl.store(Mean + rows, mean, mask=row_mask)
+        if Mean is not None:
+            tl.store(Mean + rows, mean, mask=row_mask)
         mean = tl.expand_dims(mean, 1)
         x_mean = x_block - mean
         x_mean = tl.where(mask_2d, x_mean, 0.0)
     _var = x_mean * x_mean
     var = tl.sum(_var, axis=1) * inv_D
     rstd = 1 / tl.sqrt(var + eps)
-    tl.store(Rstd + rows, rstd, mask=row_mask)
+    if Rstd is not None:
+        tl.store(Rstd + rows, rstd, mask=row_mask)
     rstd = tl.expand_dims(rstd, 1)
 
     y = x_mean * rstd
@@ -304,89 +295,33 @@ def _ln_mul_dropout_fwd_rng(  # noqa: C901
             y = tl.where(y_keep, y * dropout_scale, 0.0)
         else:
             # 1-mask: y_mask at bit 0
-            y_keep = tl.load(RANDOM_MASK + offsets, mask=mask_2d, other=True)
+            y_keep = tl.load(RANDOM_MASK + offsets, mask=mask_2d, other=0) != 0
             y = tl.where(y_keep, y * dropout_scale, 0.0)
 
+    # Mask each segment to its own logical width. At non-power-of-two D
+    # the padding of the first store must not alias the next segment.
     if CONCAT_U and CONCAT_X:
-        Y_block_ptr_u = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 3 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
+        Y_block_ptr_u = Y + tile_r.to(tl.int64) * stride_y + tile_c
+        Y_block_ptr_x = Y + tile_r.to(tl.int64) * stride_y + tile_c + D
+        Y_block_ptr_y = Y + tile_r.to(tl.int64) * stride_y + tile_c + 2 * D
 
-        Y_block_ptr_x = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 3 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        Y_block_ptr_y = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 3 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 2 * D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        tl.store(Y_block_ptr_u, u_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_x, x_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(Y_block_ptr_u, u_block.to(Y.dtype.element_ty), mask=tile_mask)
+        tl.store(Y_block_ptr_x, x_block.to(Y.dtype.element_ty), mask=tile_mask)
+        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), mask=tile_mask)
     elif CONCAT_U:
-        Y_block_ptr_u = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        Y_block_ptr_y = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(Y_block_ptr_u, u_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        Y_block_ptr_u = Y + tile_r.to(tl.int64) * stride_y + tile_c
+        Y_block_ptr_y = Y + tile_r.to(tl.int64) * stride_y + tile_c + D
+        tl.store(Y_block_ptr_u, u_block.to(Y.dtype.element_ty), mask=tile_mask)
+        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), mask=tile_mask)
     elif CONCAT_X:
-        Y_block_ptr_x = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        Y_block_ptr_y = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(Y_block_ptr_x, x_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        Y_block_ptr_x = Y + tile_r.to(tl.int64) * stride_y + tile_c
+        Y_block_ptr_y = Y + tile_r.to(tl.int64) * stride_y + tile_c + D
+        tl.store(Y_block_ptr_x, x_block.to(Y.dtype.element_ty), mask=tile_mask)
+        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), mask=tile_mask)
     else:
-        Y_block_ptr = tl.make_block_ptr(
-            base=Y,
-            shape=(N, D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
+        Y_block_ptr = Y + tile_r.to(tl.int64) * stride_y + tile_c
 
-        tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), mask=tile_mask)
 
 
 @triton.jit
@@ -1366,6 +1301,79 @@ def triton_layer_norm_mul_dropout_fwd(
     return y, mean, rstd, BLOCK_D, num_warps, seed, random_mask  # pyre-ignore[7]
 
 
+@lru_cache(maxsize=None)
+def _dropout_vjp(primal, rms, saved):
+    # RMSNorm never reads bias and never writes the mean.
+    inputs = ("X", "U", "W") if rms else ("X", "U", "W", "B")
+    stats = ("Rstd",) if rms else ("Mean", "Rstd")
+    return vtc.autodiff(
+        primal,
+        fast_math=True,
+        zeroed_grad_args=inputs,
+        saved_output_args=stats if saved else (),
+    )
+
+
+def _dropout_reverse(
+    primal,
+    dy,
+    x,
+    u,
+    weight,
+    bias,
+    mean,
+    rstd,
+    y,
+    *,
+    rms,
+    config,
+    grid,
+    same_schedule,
+    **kwargs,
+):
+    acc_type = _affine_accumulator_dtype(x.shape[0])
+    saved = (
+        same_schedule
+        and x.is_contiguous()
+        and u.is_contiguous()
+        and weight.dtype == acc_type
+        and (bool(bias.numel()) if rms else bias.dtype == acc_type)
+    )
+    # Parameter loads in the primal already convert to FP32. Use wider
+    # storage for cross-program contributions and cast the final sum once.
+    x, u, dy = x.contiguous(), u.contiguous(), dy.contiguous()
+    w = weight.to(acc_type).contiguous()
+    b = bias if rms else bias.to(acc_type).contiguous()
+    dx, du, dw = (torch.zeros_like(t) for t in (x, u, w))
+    db = torch.zeros_like(w) if rms else torch.zeros_like(b)
+    # RMSNorm permits a zero-length bias sentinel. It is unread and
+    # has no storage interval for the VTC output disjointness check.
+    b_arg = vtc.Const(b) if rms and saved else None
+    reverse = _dropout_vjp(primal, rms, saved)
+    # Callers doing a projection may need Y again. An ordinary active
+    # output consumes its seed, so give that variant a private copy.
+    output = (
+        vtc.Duplicated(y, dy.clone())
+        if y.numel()
+        else vtc.DuplicatedNoNeed.from_seed(dy)
+    )
+    reverse[grid](
+        X=vtc.Duplicated(x, dx),
+        U=vtc.Duplicated(u, du),
+        Y=output,
+        W=vtc.Duplicated(w, dw),
+        B=b_arg if rms else vtc.Duplicated(b, db),
+        Mean=vtc.Const(mean) if saved else None,
+        Rstd=vtc.Const(rstd) if saved else None,
+        stride_x=x.stride(0),
+        stride_u=u.stride(0),
+        stride_y=dy.stride(0),
+        **kwargs,
+        **config,
+    )
+    return dx, du, dw.to(weight.dtype), db.to(weight.dtype if rms else bias.dtype), y
+
+
 @maybe_register_custom_op(
     "generative_recommenders::_triton_layer_norm_mul_dropout_bwd_impl", mutates_args=()
 )
@@ -1417,6 +1425,44 @@ def _triton_layer_norm_mul_dropout_bwd_impl(
             torch.zeros((D,), dtype=weight.dtype, device=x.device),
             y,
         )
+    if random_mask.numel():
+        config = _norm_config(
+            _ln_mul_dropout_fwd_rng,
+            (BLOCK_D, use_rms_norm),
+            (x, u, x, weight, bias, mean, rstd, random_mask),
+        )
+        matched = config is not None
+        if not matched:
+            config = dict(BLOCK_N=1, num_warps=num_warps)
+        return _dropout_reverse(
+            _ln_mul_dropout_fwd_rng.fn,
+            dy,
+            x,
+            u,
+            weight,
+            bias,
+            mean,
+            rstd,
+            y,
+            rms=use_rms_norm,
+            config=config,
+            grid=(triton.cdiv(N, config["BLOCK_N"]),),
+            same_schedule=matched,
+            RANDOM_MASK=vtc.Const(random_mask),
+            N=N,
+            D=D,
+            eps=eps,
+            dropout_ratio=dropout_ratio,
+            stride_mask=random_mask.stride(0),
+            SILU_U=silu_u,
+            BLOCK_D=BLOCK_D,
+            TRAINING=training,
+            CONCAT_U=concat_u,
+            CONCAT_X=concat_x,
+            MUL_U_ACTIVATION_TYPE=mul_u_activation_type,
+            IS_RMS_NORM=use_rms_norm,
+        )
+
     dx = torch.empty_like(x)
     du = torch.empty_like(u)
     sms = torch.cuda.get_device_properties(x.device).multi_processor_count
@@ -1431,102 +1477,52 @@ def _triton_layer_norm_mul_dropout_bwd_impl(
         # the caller returns None for the bias grad.
         dbias.zero_()
 
-    # Use separated RNG when random_mask is provided (from forward pass on SM100+ path)
-    has_random_mask = random_mask.numel() > 0
-    if has_random_mask:
-        # pyre-ignore[28]
-        _ln_mul_dropout_bwd_dx_du_rng[(tile_num,)](
-            dx,
-            du,
-            dy,
-            _dweight,
-            _dbias,
-            x,
-            u,
-            y if compute_y else None,
-            weight,
-            bias,
-            mean,
-            rstd,
-            random_mask,
-            dx.stride(0),
-            du.stride(0),
-            dy.stride(0),
-            x.stride(0),
-            u.stride(0),
-            y.stride(0) if compute_y else 0,
-            random_mask.stride(0),
-            D,
-            eps,
-            dropout_ratio,
-            N=N,
-            # pyrefly: ignore [bad-argument-type]
-            SILU_U=silu_u,
-            # pyrefly: ignore [bad-argument-type]
-            BLOCK_D=BLOCK_D,
-            # pyrefly: ignore [bad-argument-type]
-            TRAINING=training,
-            # pyrefly: ignore [bad-argument-type]
-            CONCAT_U=concat_u,
-            # pyrefly: ignore [bad-argument-type]
-            CONCAT_X=concat_x,
-            # pyrefly: ignore [bad-argument-type]
-            MUL_U_ACTIVATION_TYPE=mul_u_activation_type,
-            # pyrefly: ignore [bad-argument-type]
-            COMPUTE_Y=compute_y,
-            # pyrefly: ignore [bad-argument-type]
-            IS_RMS_NORM=use_rms_norm,
-            # pyrefly: ignore [unexpected-keyword]
-            num_warps=num_warps,
-        )
-
-    else:
-        # pyre-ignore[28]
-        _ln_mul_dropout_bwd_dx_du[(tile_num,)](
-            dx,
-            du,
-            dy,
-            _dweight,
-            _dbias,
-            x,
-            u,
-            y if compute_y else None,
-            weight,
-            bias,
-            mean,
-            rstd,
-            dx.stride(0),
-            du.stride(0),
-            dy.stride(0),
-            x.stride(0),
-            u.stride(0),
-            y.stride(0) if compute_y else 0,
-            D,
-            eps,
-            seed,
-            dropout_ratio,
-            N=N,
-            # pyrefly: ignore [bad-argument-type]
-            SILU_U=silu_u,
-            # pyrefly: ignore [bad-argument-type]
-            BLOCK_D=BLOCK_D,
-            # pyrefly: ignore [bad-argument-type]
-            TRAINING=training,
-            # pyrefly: ignore [bad-argument-type]
-            CONCAT_U=concat_u,
-            # pyrefly: ignore [bad-argument-type]
-            CONCAT_X=concat_x,
-            # pyrefly: ignore [bad-argument-type]
-            MUL_U_ACTIVATION_TYPE=mul_u_activation_type,
-            # pyrefly: ignore [bad-argument-type]
-            COMPUTE_Y=compute_y,
-            # pyrefly: ignore [bad-argument-type]
-            FAST_DROPOUT=COMPUTE_OUTPUT_LN_FAST_DROPOUT,
-            # pyrefly: ignore [bad-argument-type]
-            IS_RMS_NORM=use_rms_norm,
-            # pyrefly: ignore [unexpected-keyword]
-            num_warps=num_warps,
-        )
+    # pyre-ignore[28]
+    _ln_mul_dropout_bwd_dx_du[(tile_num,)](
+        dx,
+        du,
+        dy,
+        _dweight,
+        _dbias,
+        x,
+        u,
+        y if compute_y else None,
+        weight,
+        bias,
+        mean,
+        rstd,
+        dx.stride(0),
+        du.stride(0),
+        dy.stride(0),
+        x.stride(0),
+        u.stride(0),
+        y.stride(0) if compute_y else 0,
+        D,
+        eps,
+        seed,
+        dropout_ratio,
+        N=N,
+        # pyrefly: ignore [bad-argument-type]
+        SILU_U=silu_u,
+        # pyrefly: ignore [bad-argument-type]
+        BLOCK_D=BLOCK_D,
+        # pyrefly: ignore [bad-argument-type]
+        TRAINING=training,
+        # pyrefly: ignore [bad-argument-type]
+        CONCAT_U=concat_u,
+        # pyrefly: ignore [bad-argument-type]
+        CONCAT_X=concat_x,
+        # pyrefly: ignore [bad-argument-type]
+        MUL_U_ACTIVATION_TYPE=mul_u_activation_type,
+        # pyrefly: ignore [bad-argument-type]
+        COMPUTE_Y=compute_y,
+        # pyrefly: ignore [bad-argument-type]
+        FAST_DROPOUT=COMPUTE_OUTPUT_LN_FAST_DROPOUT,
+        # pyrefly: ignore [bad-argument-type]
+        IS_RMS_NORM=use_rms_norm,
+        # pyrefly: ignore [unexpected-keyword]
+        num_warps=num_warps,
+    )
 
     def grid(META):
         return (triton.cdiv(D, META["BLOCK_D"]),)

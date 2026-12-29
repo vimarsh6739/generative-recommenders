@@ -2143,10 +2143,7 @@ def triton_addmm_tma_bwd(
             vtc.Duplicated(x32, dx),
             vtc.Duplicated(w32, dw),
             vtc.Duplicated(y32, dy),
-            vtc.Duplicated(
-                torch.empty_like(dz, memory_format=torch.contiguous_format),
-                dz.clone(memory_format=torch.contiguous_format),
-            ),
+            vtc.DuplicatedNoNeed.from_seed(dz.contiguous()),
             m,
             n,
             k,

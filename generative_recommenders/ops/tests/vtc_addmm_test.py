@@ -102,7 +102,13 @@ class AddmmTest(unittest.TestCase):
             z = generic.triton_addmm_fwd_tma_persistent(
                 x, w, bias, warp_specialize=False
             )
-            dz = torch.randn_like(z)
+            # The omitted output receives either a borrowable contiguous
+            # cotangent or a strided view that needs a compact copy.
+            dz = (
+                torch.randn_like(z)
+                if vector
+                else torch.randn(m, 2 * n, device=z.device, dtype=z.dtype)[:, ::2]
+            )
             seed = dz.clone()
             target = torch.autograd.grad(expected, args, dz.double())
             actual = generic.triton_addmm_tma_bwd(x, w, bias, dz)

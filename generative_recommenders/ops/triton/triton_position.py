@@ -26,6 +26,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 
 try:
     torch.ops.load_library("//hammer/ops/cuda:cuda_ops")
@@ -75,7 +76,7 @@ def _add_timestamp_position_embeddings_kernel(
     TsInds,
     NumTargets,
     AUTOTUNE_MAX_SEQ_LEN,
-    D,
+    D: tl.constexpr,
     num_time_buckets,
     time_bucket_increments,
     time_bucket_scale,
@@ -109,8 +110,6 @@ def _add_timestamp_position_embeddings_kernel(
     if start_n >= seq_len:
         return
     offs_n = start_n + tl.arange(0, BLOCK_N)
-    offs_d = tl.arange(0, BLOCK_D)
-    seq_emb_offsets = offs_n[:, None] * stride_sn + offs_d[None, :]
     SeqEmb += seq_start.to(tl.int64) * stride_sn
     mask_n = offs_n < seq_len
     # position encoding
@@ -129,7 +128,6 @@ def _add_timestamp_position_embeddings_kernel(
     pos_inds = tl.where(offs_n < max_contextual_seq_len, offs_n, pos_inds)
     if TRAINING:
         tl.store(PosInds + seq_start + offs_n, pos_inds, mask=mask_n)
-    pos_emb_offsets = pos_inds[:, None] * stride_pn + offs_d[None, :]
     # timestamp encoding
     ts = tl.load(TS + seq_start + offs_n, mask=mask_n)
     query_time = tl.load(TS + seq_end - 1)
@@ -145,20 +143,20 @@ def _add_timestamp_position_embeddings_kernel(
     ts = tl.where(ts < num_time_buckets, ts, num_time_buckets)
     if TRAINING:
         tl.store(TsInds + seq_start + offs_n, ts, mask=mask_n)
-    ts_emb_offsets = ts[:, None] * stride_tn + offs_d[None, :]
     Out += seq_start.to(tl.int64) * stride_on
-    out_offsets = Out + offs_n[:, None] * stride_on + offs_d[None, :]
-    for _d in range(0, D, BLOCK_D):
-        mask = (offs_n[:, None] < seq_len) and offs_d[None, :] < D
+    # Keep the column index explicit instead of carrying pointers through
+    # the loop. Reverse can then omit Out entirely.
+    for start_d in range(0, D, BLOCK_D):
+        offs_d = start_d + tl.arange(0, BLOCK_D)
+        mask = (offs_n[:, None] < seq_len) & (offs_d[None, :] < D)
+        seq_emb_offsets = offs_n[:, None] * stride_sn + offs_d[None, :]
+        pos_emb_offsets = pos_inds[:, None] * stride_pn + offs_d[None, :]
+        ts_emb_offsets = ts[:, None] * stride_tn + offs_d[None, :]
+        out_offsets = Out + offs_n[:, None] * stride_on + offs_d[None, :]
         seq_emb = tl.load(SeqEmb + seq_emb_offsets, mask=mask)
         pos_emb = tl.load(PosEmb + pos_emb_offsets, mask=mask)
         ts_emb = tl.load(TsEmb + ts_emb_offsets, mask=mask)
         tl.store(out_offsets, seq_emb + (pos_emb + ts_emb).to(seq_emb.dtype), mask=mask)
-        seq_emb_offsets += BLOCK_D
-        pos_emb_offsets += BLOCK_D
-        ts_emb_offsets += BLOCK_D
-        out_offsets += BLOCK_D
-        offs_d += BLOCK_D
 
 
 def bwd_pre_hook(nargs):
@@ -397,6 +395,14 @@ def _(
     )
 
 
+_position_vjp = vtc.autodiff(
+    _add_timestamp_position_embeddings_kernel.fn,
+    fast_math=True,
+    zeroed_grad_args=("SeqEmb", "PosEmb", "TsEmb"),
+    saved_output_args=("PosInds", "TsInds"),
+)
+
+
 class _AddTimestampPositionEmbeddingsFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -427,65 +433,73 @@ class _AddTimestampPositionEmbeddingsFunction(torch.autograd.Function):
             interleave_targets,
             time_bucket_fn,
         )
-        try:
-            values = torch.arange(
-                0, seq_embeddings.shape[0], dtype=torch.int32, device=out.device
-            )
-            sorted_ts_key_inds, sorted_ts_value_inds = torch.ops.hammer.sort_kv_pairs(
-                ts_inds, values
-            )
-            sorted_pos_key_inds, sorted_pos_value_inds = torch.ops.hammer.sort_kv_pairs(
-                pos_inds, values
-            )
-        except Exception:
-            sorted_ts_key_inds, sorted_ts_value_inds = torch.sort(ts_inds)
-            sorted_pos_key_inds, sorted_pos_value_inds = torch.sort(pos_inds)
+        # The generated reverse can use the actual forward outputs directly.
+        # Sorted copies are only needed by the segmented handwritten reductions.
         ctx.save_for_backward(
-            sorted_pos_key_inds,
-            sorted_pos_value_inds,
-            sorted_ts_key_inds,
-            sorted_ts_value_inds,
+            seq_embeddings,
+            seq_offsets,
+            pos_embeddings,
+            ts_embeddings,
+            timestamps,
+            seq_lengths,
+            num_targets,
+            pos_inds,
+            ts_inds,
         )
-        ctx.B = seq_lengths.shape[0]
         ctx.max_seq_len = max_seq_len
-        ctx.pos_emb_size = pos_embeddings.shape[0]
-        ctx.ts_emb_size = ts_embeddings.shape[0]
-        ctx.pos_dtype = pos_embeddings.dtype
-        ctx.ts_dtype = ts_embeddings.dtype
+        ctx.max_contextual_seq_len = max_contextual_seq_len
+        ctx.interleave_targets = interleave_targets
+        ctx.time_bucket_fn = time_bucket_fn
+        ctx.config = _add_timestamp_position_embeddings_kernel.best_config
         return out
 
     @staticmethod
-    # pyre-ignore[14]
-    def backward(
-        ctx, d_out: torch.Tensor
-    ) -> Tuple[
-        torch.Tensor,
-        None,
-        torch.Tensor,
-        torch.Tensor,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ]:
-        d_pos_embeddings, d_ts_embeddings = (
-            triton_add_timestamp_positional_embeddings_bwd(
-                switch_to_contiguous_if_needed(d_out),
-                *ctx.saved_tensors,
-                ctx.B,
-                ctx.max_seq_len,
-                ctx.pos_emb_size,
-                ctx.ts_emb_size,
+    def backward(ctx, d_out):
+        x, offsets, pos, ts, times, lengths, targets, ip, it = ctx.saved_tensors
+        x = x.contiguous()
+        # Accumulate repeated table entries in FP32 before the final conversion.
+        p = pos.float().contiguous()
+        t = ts.float().contiguous()
+        dx, dp, dt = torch.zeros_like(x), torch.zeros_like(p), torch.zeros_like(t)
+        if x.numel():
+            d = x.shape[1]
+            config = ctx.config.all_kwargs()
+            grid = (lengths.shape[0], triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]))
+            _position_vjp[grid](
+                SeqEmb=vtc.Duplicated(x, dx),
+                Offsets=vtc.Const(offsets),
+                Lengths=vtc.Const(lengths),
+                PosEmb=vtc.Duplicated(p, dp),
+                TsEmb=vtc.Duplicated(t, dt),
+                Out=vtc.DuplicatedNoNeed.from_seed(d_out),
+                TS=vtc.Const(times.contiguous()),
+                PosInds=vtc.Const(ip),
+                TsInds=vtc.Const(it),
+                NumTargets=vtc.Const(targets),
+                AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(ctx.max_seq_len),
+                D=d,
+                num_time_buckets=ts.size(0) - 1,
+                time_bucket_increments=60.0,
+                time_bucket_scale=1.0,
+                time_delta=0,
+                max_contextual_seq_len=ctx.max_contextual_seq_len,
+                max_pos_ind=pos.shape[0],
+                stride_sn=d,
+                stride_pn=d,
+                stride_tn=d,
+                stride_on=d,
+                TRAINING=True,
+                HAS_MULTIPLE_TARGETS=targets is not None,
+                INTERLEAVE_TARGETS=ctx.interleave_targets,
+                TIME_BUCKET_FN=ctx.time_bucket_fn,
+                BLOCK_D=min(64, triton.next_power_of_2(d)),
+                **config,
             )
-        )
         return (
-            d_out,
+            dx,
             None,
-            d_pos_embeddings.to(ctx.pos_dtype),
-            d_ts_embeddings.to(ctx.ts_dtype),
+            dp.to(pos.dtype),
+            dt.to(ts.dtype),
             None,
             None,
             None,

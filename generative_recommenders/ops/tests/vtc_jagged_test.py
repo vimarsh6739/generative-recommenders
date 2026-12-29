@@ -87,3 +87,45 @@ class JaggedTest(unittest.TestCase):
             y = ops.helion_concat_2D_jagged(10, a, b, offsets([8, 4]), offsets([2, 2]))
             expected = torch.cat((a[:8], b[:2], a[8:], b[2:]))
             check_vjp((y,), (expected,), (a, b))
+
+    def split(self, multi=False, prefix=0, lb=False, helion=False):
+        ops.set_split_concat_2d_jagged_multirow_kernel(multi)
+        ops.set_split_concat_2d_jagged_lb_kernel(lb)
+        for dtype in (torch.float32, torch.bfloat16):
+            for mode in (
+                ["jagged", "skip"] if prefix or lb else ["jagged", "skip", "dense"]
+            ):
+                left = [8, 0, 11, 17]
+                right = [4, 2, 3, 16] if mode != "dense" else [12] * len(left)
+                x = torch.randn(
+                    sum(left) + sum(right),
+                    35,
+                    dtype=dtype,
+                    device="cuda",
+                    requires_grad=True,
+                )
+                a, b = [], []
+                for row, n in zip(x.split([l + r for l, r in zip(left, right)]), left):
+                    a.append(row[prefix : prefix + n])
+                    b.extend([row[:prefix], row[prefix + n :]])
+                a, b = torch.cat(a), torch.cat(b)
+                skip = mode == "skip"
+                dense = mode == "dense"
+                inputs = (
+                    x,
+                    33,
+                    offsets(left),
+                    None if dense else offsets(right),
+                    12 if dense else 0,
+                )
+                if helion:
+                    actual = ops.helion_split_2D_jagged(*inputs, skip_left=skip)
+                else:
+                    actual = ops.triton_split_2D_jagged(
+                        *inputs, prefix, len(a), len(b), skip_left=skip
+                    )
+                expected = (a[:0] if skip else a, b.view(4, 12, 35) if dense else b)
+                check_vjp(actual, expected, (x,))
+
+    def test_split(self):
+        self.split()

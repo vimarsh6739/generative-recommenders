@@ -1672,38 +1672,37 @@ def split_2D_jagged_w_prefix(
         seq_len = seq_len_a
     else:
         seq_len = seq_len_a + seq_len_b
-    if off_n >= seq_len:
-        return
+    # Keep the guard structured when Triton inlines this helper for AD.
+    if off_n < seq_len:
+        if IS_REPLACE:
+            seq_start = seq_start_a
+            out_seq_b_start = seq_len_a - seq_len_b
+        else:
+            seq_start = seq_start_a + seq_start_b
+            out_seq_b_start = seq_len_a + n_prefix_to_B
 
-    if IS_REPLACE:
-        seq_start = seq_start_a
-        out_seq_b_start = seq_len_a - seq_len_b
-    else:
-        seq_start = seq_start_a + seq_start_b
-        out_seq_b_start = seq_len_a + n_prefix_to_B
+        offs_d = tl.arange(0, BLOCK_D)
+        d_mask = offs_d < D
+        in_ptrs = JaggedIn + (seq_start + off_n).to(tl.int64) * stride_id + offs_d
+        v = tl.load(in_ptrs, mask=d_mask)
 
-    offs_d = tl.arange(0, BLOCK_D)
-    d_mask = offs_d < D
-    in_ptrs = JaggedIn + (seq_start + off_n).to(tl.int64) * stride_id + offs_d
-    v = tl.load(in_ptrs, mask=d_mask)
+        # Determine whether this position writes to A or B.
+        # Using mask-based stores avoids a pointer phi node (OutA vs OutB),
+        # which fails on AMD when the inductor applies tt.pointer_range asymmetrically.
+        use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
 
-    # Determine whether this position writes to A or B.
-    # Using mask-based stores avoids a pointer phi node (OutA vs OutB),
-    # which fails on AMD when the inductor applies tt.pointer_range asymmetrically.
-    use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
+        # Store to A
+        off_a = off_n - n_prefix_to_B
+        out_a_ptrs = OutA + (off_a + seq_start_a).to(tl.int64) * stride_ad + offs_d
+        tl.store(out_a_ptrs, v, mask=use_a & d_mask)
 
-    # Store to A
-    off_a = off_n - n_prefix_to_B
-    out_a_ptrs = OutA + (off_a + seq_start_a).to(tl.int64) * stride_ad + offs_d
-    tl.store(out_a_ptrs, v, mask=use_a & d_mask)
-
-    # Store to B
-    off_b = off_n - out_seq_b_start + n_prefix_to_B
-    off_b = tl.where(
-        off_n < n_prefix_to_B, off_b + out_seq_b_start - n_prefix_to_B, off_b
-    )
-    out_b_ptrs = OutB + (off_b + seq_start_b).to(tl.int64) * stride_bd + offs_d
-    tl.store(out_b_ptrs, v, mask=~use_a & d_mask)
+        # Store to B
+        off_b = off_n - out_seq_b_start + n_prefix_to_B
+        off_b = tl.where(
+            off_n < n_prefix_to_B, off_b + out_seq_b_start - n_prefix_to_B, off_b
+        )
+        out_b_ptrs = OutB + (off_b + seq_start_b).to(tl.int64) * stride_bd + offs_d
+        tl.store(out_b_ptrs, v, mask=~use_a & d_mask)
 
 
 @triton.jit
@@ -2100,6 +2099,52 @@ class _HelionConcat2DJaggedFunction(torch.autograd.Function):
         return None, da, db, None, None
 
 
+_split_vjp = vtc.autodiff(
+    split_2D_jagged, fast_math=True, zeroed_grad_args=("JaggedIn",)
+)
+
+
+def _split_seed(seed):
+    # VTC checks storage ranges for all pointer arguments. An empty side has
+    # no valid rows, but still needs a non-null address for masked stores.
+    if not seed.numel():
+        seed = seed.new_zeros(1)
+    return vtc.DuplicatedNoNeed.from_seed(seed)
+
+
+def _split_backward(ctx, values, oa, ob, da, db):
+    # Offsets refer to flattened rows, including when a dense side is 3D.
+    values = values.contiguous()
+    dx = torch.zeros_like(values)
+    if values.numel() == 0:
+        return dx
+    if ctx.skip_left and not ctx.multirow:
+        # The single-row primal computes the discarded output in full.
+        da = db.new_zeros((values.size(0) - db.numel() // ctx.D, ctx.D))
+    grid = (ctx.max_seq_len, ctx.B)
+    kernel = _split_vjp
+    options = dict(
+        DenseSize=ctx.dense_size,
+        IS_DENSE_A=ctx.is_dense_a,
+        IS_DENSE_B=ctx.is_dense_b,
+        IS_REPLACE=False,
+    )
+    kernel[grid](
+        JaggedIn=vtc.Duplicated(values, dx),
+        OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
+        OffsetsB=vtc.Const(None if ctx.is_dense_b else ob),
+        OutA=_split_seed(da),
+        OutB=_split_seed(db),
+        D=ctx.D,
+        stride_id=ctx.D,
+        stride_ad=ctx.D,
+        stride_bd=ctx.D,
+        BLOCK_D=triton.next_power_of_2(ctx.D),
+        **options,
+    )
+    return dx
+
+
 class _Split2DJaggedFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -2230,7 +2275,8 @@ class _Split2DJaggedFunction(torch.autograd.Function):
             values_a = values_a.reshape(B, dense_size, D)
         if is_dense_b:
             values_b = values_b.reshape(B, dense_size, D)
-        ctx.save_for_backward(offsets_a, offsets_b)
+        ctx.save_for_backward(offsets_a, offsets_b, values)
+        ctx.multirow = _should_use_multirow()
         ctx.max_seq_len = max_seq_len
         # From a shape: stays an int even when seq_len_a/b are device tensors.
         ctx.num_rows = values.size(0)
@@ -2248,7 +2294,10 @@ class _Split2DJaggedFunction(torch.autograd.Function):
     def backward(
         ctx, *d_values
     ) -> Tuple[torch.Tensor, None, None, None, None, None, None, None, None, None]:
-        offsets_a, offsets_b = ctx.saved_tensors
+        offsets_a, offsets_b, values = ctx.saved_tensors
+        if not ctx.use_lb and not ctx.multirow and not ctx.n_prefix_to_right:
+            dx = _split_backward(ctx, values, offsets_a, offsets_b, *d_values)
+            return dx, None, None, None, None, None, None, None, None, None
         is_dense_a, is_dense_b = ctx.is_dense_a, ctx.is_dense_b
         values_a, values_b = d_values
         BLOCK_D = triton.next_power_of_2(ctx.D)

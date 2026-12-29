@@ -24,8 +24,8 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.ops.utils import (
-    copy_if_different_ptr,
     maybe_register_custom_op,
 )
 
@@ -43,7 +43,6 @@ except ImportError:
 from generative_recommenders.common import (
     autotune_max_seq_len,
     prev_power_of_2,
-    switch_to_contiguous_if_needed,
     triton_autotune,
 )
 from triton.language.extra.libdevice import (  # @manual=//triton:triton
@@ -404,8 +403,9 @@ def _hstu_attn_fwd_one_block(  # noqa: C901
     BLOCK_D_V: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ENABLE_TMA: tl.constexpr,
+    valid_tile=True,
+    REPLAY_V: tl.constexpr = None,
 ):
-    start_n = tl.multiple_of(start_n, BLOCK_N)
     # -- compute qk ----
     k = None
     qk = None
@@ -416,7 +416,10 @@ def _hstu_attn_fwd_one_block(  # noqa: C901
         # tma can only be loaded in one order, use trans afterwards
         qk = tl.dot(q, tl.trans(k), allow_tf32=ALLOW_TF32) * alpha
     else:
-        k = tl.load(K_block_ptr, boundary_check=(1,), padding_option="zero")
+        valid_n = (offs_n < seq_len) & valid_tile
+        k = tl.load(K_block_ptr, mask=valid_n[None, :], other=0.0)
+        if REPLAY_V is not None:
+            k = k.to(q.dtype)
         qk = tl.dot(q, k, allow_tf32=ALLOW_TF32) * alpha
     invalid_mask = offs_m[:, None] == offs_n[None, :]
     max_ids = seq_len
@@ -460,14 +463,20 @@ def _hstu_attn_fwd_one_block(  # noqa: C901
             (offs_m[:, None] == 0) & (offs_n[None, :] < max_ids)
         )
     scale = tl.where(invalid_mask, (1.0 / MAX_SEQ_LEN), 0.0)
-    silu = fast_dividef(qk, 1.0 + fast_expf(-qk)) * scale
+    if REPLAY_V is None:
+        silu = fast_dividef(qk, 1.0 + fast_expf(-qk)) * scale
+    else:
+        # The external libdevice entry points have no reverse rules.
+        silu = qk / (1.0 + tl.exp(-qk)) * scale
     v = None
     if ENABLE_TMA:
         v = V.load(
             [(seq_start + start_n).to(tl.int32), offset_vh.to(tl.int32)],
         )
     else:
-        v = tl.load(V_block_ptr, boundary_check=(0,), padding_option="zero")
+        v = tl.load(V_block_ptr, mask=valid_n[:, None], other=0.0)
+        if REPLAY_V is not None:
+            v = v.to(REPLAY_V)
     silu = silu.to(v.dtype)
     return tl.dot(silu, v, allow_tf32=ALLOW_TF32)
 
@@ -513,6 +522,8 @@ def _hstu_attn_fwd_compute(  # noqa C901
     HAS_MIN_FULL_ATTN_SEQ_LEN: tl.constexpr,
     ENABLE_TMA: tl.constexpr,
     TMA_DESC_SIZE: tl.constexpr,
+    REPLAY_MAX: tl.constexpr = 0,
+    REPLAY_Q: tl.constexpr = None,
 ):
     seq_start = tl.load(seq_offsets + off_z).to(tl.int64)
     off_h = off_h.to(tl.int64)
@@ -540,40 +551,25 @@ def _hstu_attn_fwd_compute(  # noqa C901
         V_block_ptr = None
         if not ENABLE_TMA:
             if IS_DELTA_Q:
-                Q_block_ptr = tl.make_block_ptr(
-                    base=Q + off_h * stride_qh + off_z * DeltaSize * stride_qm,
-                    shape=(DeltaSize, BLOCK_D_Q),
-                    strides=(stride_qm, 1),
-                    offsets=(start_m_delta, 0),
-                    block_shape=(BLOCK_M, BLOCK_D_Q),
-                    order=(1, 0),
-                )
+                q_base = Q + off_h * stride_qh + off_z * DeltaSize * stride_qm
+                q_rows = start_m_delta + tl.arange(0, BLOCK_M)
+                q_mask = q_rows < DeltaSize
             else:
-                Q_block_ptr = tl.make_block_ptr(
-                    base=Q + off_h * stride_qh + seq_start * stride_qm,
-                    shape=(seq_len, BLOCK_D_Q),
-                    strides=(stride_qm, 1),
-                    offsets=(start_m, 0),
-                    block_shape=(BLOCK_M, BLOCK_D_Q),
-                    order=(1, 0),
-                )
-            q = tl.load(Q_block_ptr, boundary_check=(0,), padding_option="zero")
-
-            K_block_ptr = tl.make_block_ptr(
-                base=K + off_h * stride_kh + seq_start * stride_kn,
-                shape=(BLOCK_D_Q, seq_len),
-                strides=(1, stride_kn),
-                offsets=(0, 0),
-                block_shape=(BLOCK_D_Q, BLOCK_N),
-                order=(0, 1),
+                q_base = Q + off_h * stride_qh + seq_start * stride_qm
+                q_rows = offs_m
+                q_mask = q_rows < seq_len
+            q_cols = tl.arange(0, BLOCK_D_Q)
+            Q_block_ptr = q_base + q_rows[:, None].to(tl.int64) * stride_qm + q_cols[None, :]
+            q = tl.load(Q_block_ptr, mask=q_mask[:, None], other=0.0)
+            if REPLAY_MAX:
+                q = q.to(REPLAY_Q)
+            K_block_ptr = (
+                K + off_h * stride_kh + seq_start * stride_kn
+                + q_cols[:, None] + offs_n[None, :] * stride_kn
             )
-            V_block_ptr = tl.make_block_ptr(
-                base=V + off_h * stride_vh + seq_start * stride_vn,
-                shape=(seq_len, BLOCK_D_V),
-                strides=(stride_vn, 1),
-                offsets=(0, 0),
-                block_shape=(BLOCK_N, BLOCK_D_V),
-                order=(1, 0),
+            V_block_ptr = (
+                V + off_h * stride_vh + seq_start * stride_vn
+                + offs_n[:, None] * stride_vn + tl.arange(0, BLOCK_D_V)[None, :]
             )
         else:
             if IS_DELTA_Q:
@@ -620,23 +616,28 @@ def _hstu_attn_fwd_compute(  # noqa C901
                 uih_end = (uih_end + BLOCK_N - 1) // BLOCK_N * BLOCK_N
                 if uih_end < start_m:
                     high = seq_len - n_targets
+                    # A partial window can otherwise cover the diagonal
+                    # twice when BLOCK_N > BLOCK_M. End this history
+                    # sweep at the next key boundary, before start_m.
+                    low = low // BLOCK_N * BLOCK_N
 
-        if low > 0:
-            if not ENABLE_TMA:
-                K_block_ptr = tl.advance(K_block_ptr, (0, low))
-                V_block_ptr = tl.advance(V_block_ptr, (low, 0))
-        end_n = low
-        for start_n in range(low, high, BLOCK_N):
+        # Keep the forward's dynamic interval. The reverse specialization
+        # needs a static upper bound even when low and high depend on
+        # device offsets. Compute pointers by index to avoid a loop tape.
+        for step in range(0, REPLAY_MAX if REPLAY_MAX else high - low, BLOCK_N):
+            start_n = low + step
             acc += _hstu_attn_fwd_one_block(
                 start_n=start_n,
+                valid_tile=start_n < high if REPLAY_MAX else True,
+                REPLAY_V=Out.dtype.element_ty if REPLAY_MAX else None,
                 seq_len=seq_len,
                 offs_m=offs_m,
                 offs_n=offs_n + start_n,
                 q=q,
                 K=K,
                 V=V,
-                K_block_ptr=K_block_ptr,
-                V_block_ptr=V_block_ptr,
+                K_block_ptr=None if ENABLE_TMA else K_block_ptr + start_n.to(tl.int64) * stride_kn,
+                V_block_ptr=None if ENABLE_TMA else V_block_ptr + start_n.to(tl.int64) * stride_vn,
                 offset_kh=off_h * stride_kh,
                 offset_vh=off_h * stride_vh,
                 seq_start=seq_start,
@@ -656,33 +657,22 @@ def _hstu_attn_fwd_compute(  # noqa C901
                 BLOCK_N=BLOCK_N,
                 ENABLE_TMA=ENABLE_TMA,
             )
-            if not ENABLE_TMA:
-                K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_N))
-                V_block_ptr = tl.advance(V_block_ptr, (BLOCK_N, 0))
-            end_n += BLOCK_N
 
         if HAS_MULTIPLE_TARGETS:
-            # pyre-ignore[61]
             if uih_end < start_m:
-                low_delta = start_m
-                high_delta = start_m + BLOCK_M
-                offset = (low_delta - end_n).to(tl.int32)
-                if not ENABLE_TMA:
-                    K_block_ptr = tl.advance(K_block_ptr, (0, offset))
-                    V_block_ptr = tl.advance(V_block_ptr, (offset, 0))
-                for start_delta in tl.range(
-                    low_delta, high_delta, BLOCK_N, num_stages=1
-                ):
+                for delta in tl.range(0, BLOCK_M, BLOCK_N, num_stages=1):
+                    start_delta = start_m + delta
                     acc += _hstu_attn_fwd_one_block(
                         start_n=start_delta,
+                        REPLAY_V=Out.dtype.element_ty if REPLAY_MAX else None,
                         seq_len=seq_len,
                         offs_m=offs_m,
                         offs_n=offs_n + start_delta,
                         q=q,
                         K=K,
                         V=V,
-                        K_block_ptr=K_block_ptr,
-                        V_block_ptr=V_block_ptr,
+                        K_block_ptr=None if ENABLE_TMA else K_block_ptr + start_delta.to(tl.int64) * stride_kn,
+                        V_block_ptr=None if ENABLE_TMA else V_block_ptr + start_delta.to(tl.int64) * stride_vn,
                         offset_kh=off_h * stride_kh,
                         offset_vh=off_h * stride_vh,
                         seq_start=seq_start,
@@ -702,9 +692,6 @@ def _hstu_attn_fwd_compute(  # noqa C901
                         BLOCK_N=BLOCK_N,
                         ENABLE_TMA=ENABLE_TMA,
                     )
-                    if not ENABLE_TMA:
-                        K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_N))
-                        V_block_ptr = tl.advance(V_block_ptr, (BLOCK_N, 0))
         # Don't use TMA in Jagged case since we don't want to overwrite
         # the output of another sequence
         if IS_DELTA_Q:
@@ -1720,6 +1707,8 @@ def _hstu_attn_fwd(  # noqa C901
     TMA_DESC_SIZE: tl.constexpr,
     min_full_attn_seq_len,
     HAS_MIN_FULL_ATTN_SEQ_LEN: tl.constexpr,
+    REPLAY_MAX: tl.constexpr = 0,
+    REPLAY_Q: tl.constexpr = None,
 ):
     off_hz = tl.program_id(1)
     off_z = off_hz // H
@@ -1805,6 +1794,8 @@ def _hstu_attn_fwd(  # noqa C901
             BLOCK_N=BLOCK_N,
             ENABLE_TMA=ENABLE_TMA,
             TMA_DESC_SIZE=TMA_DESC_SIZE,
+            REPLAY_MAX=REPLAY_MAX,
+            REPLAY_Q=REPLAY_Q,
         )
 
 
@@ -2759,6 +2750,29 @@ def _hstu_attn_bwd(  # noqa C901
             )
 
 
+_TMA_DESC_SIZE = 128
+
+
+def _attention_descriptor(x: torch.Tensor):
+    # Preprocessing splits Q, K and V from a single UVQK projection.
+    # TMA indexes a row by head offset and a column within that head,
+    # but the next row starts after the entire projection.
+    rows, heads, width = x.shape
+    return TensorDescriptor(
+        x,
+        shape=[rows, (heads - 1) * x.stride(1) + width],
+        strides=[x.stride(0), 1],
+        block_shape=[1, 1],
+    )
+
+
+def _allocate_workspace(size: int, align: int, stream: Optional[int]):
+    # This allocator stays installed after the TMA launch. Triton also
+    # uses it for global scratch with a smaller alignment (e.g. 16 bytes).
+    assert _TMA_DESC_SIZE % align == 0
+    return torch.empty(size, dtype=torch.int8, device="cuda")
+
+
 @maybe_register_custom_op(
     "generative_recommenders::triton_hstu_attention_fwd", mutates_args=()
 )
@@ -2790,39 +2804,17 @@ def triton_hstu_attention_fwd(
     if L == 0:
         return out
 
-    TMA_DESC_SIZE = 128
     workspace = None
     desc_q = q
     desc_k = k
     desc_v = v
 
     if enable_tma and tensor_descriptor_tma:
-        dummy_block = [1, 1]
-        desc_q = TensorDescriptor(
-            q,
-            shape=[L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
-        desc_v = TensorDescriptor(
-            v,
-            shape=[L, H * DimV],
-            strides=[H * DimV, 1],
-            block_shape=dummy_block,
-        )
-        desc_k = TensorDescriptor(
-            k,
-            shape=[L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
+        desc_q = _attention_descriptor(q)
+        desc_k = _attention_descriptor(k)
+        desc_v = _attention_descriptor(v)
 
-    def alloc_fn(size: int, align: int, stream: Optional[int]):
-        assert align == TMA_DESC_SIZE
-        return torch.empty(size, dtype=torch.int8, device="cuda")
-
-    # pyre-ignore [6]
-    triton.set_allocator(alloc_fn)
+    triton.set_allocator(_allocate_workspace)
     grid = lambda meta: (  # noqa E731
         triton.cdiv(N, meta["BLOCK_M"]),
         Z * H,
@@ -2867,9 +2859,123 @@ def triton_hstu_attention_fwd(
         HAS_MIN_FULL_ATTN_SEQ_LEN=has_min_full_attn_seq_len,
         HAS_SORT_BY_LENGTH_INDICES=has_sort_by_length_indices,
         ENABLE_TMA=enable_tma,
-        TMA_DESC_SIZE=TMA_DESC_SIZE,
+        TMA_DESC_SIZE=_TMA_DESC_SIZE,
     )
     return out
+
+
+_attention_vjp = vtc.autodiff(
+    _hstu_attn_fwd.fn, fast_math=True, zeroed_grad_args=("Q", "K", "V")
+)
+
+
+def _attention_backward(
+    reverse,
+    dout,
+    q,
+    k,
+    v,
+    dq,
+    dk,
+    dv,
+    seq_offsets,
+    num_targets,
+    N,
+    alpha,
+    max_attn_len,
+    contextual_seq_len,
+    sort_by_length_indices,
+    min_full_attn_seq_len,
+):
+    if not dout.numel():
+        dq.zero_()
+        dk.zero_()
+        dv.zero_()
+        return
+    z = seq_offsets.numel() - 1
+    _, heads, dim_q = q.shape
+    dim_v = v.shape[2]
+    qtype = {
+        torch.float16: tl.float16,
+        torch.bfloat16: tl.bfloat16,
+        torch.float32: tl.float32,
+    }[q.dtype]
+
+    # Keep the original dot dtypes inside the primal. Wider base pointers
+    # allow different programs to contribute to the same K/V shadow in
+    # FP32. Disjoint storage lets VTC reload immutable tiles in reverse.
+    x, keys, values = (a.float().contiguous() for a in (q, k, v))
+    if keys.untyped_storage().data_ptr() == x.untyped_storage().data_ptr():
+        keys = keys.clone()
+    if values.untyped_storage().data_ptr() in (
+        x.untyped_storage().data_ptr(),
+        keys.untyped_storage().data_ptr(),
+    ):
+        values = values.clone()
+    dx, dk32, dv32 = (torch.zeros_like(a) for a in (x, keys, values))
+    seed = dout.contiguous()
+    # The reference uses a column-wise schedule. Replay the original row
+    # primal with one query tile per program. The bound covers the last
+    # partial query tile, including its target-only diagonal.
+    block = 16
+    grid = (triton.cdiv(N, block), z * heads)
+    reverse[grid](
+        Q=vtc.Duplicated(x, dx),
+        K=vtc.Duplicated(keys, dk32),
+        V=vtc.Duplicated(values, dv32),
+        workspace_ptr=None,
+        sort_by_length_indices=vtc.Const(sort_by_length_indices)
+        if sort_by_length_indices is not None
+        else None,
+        seq_offsets=vtc.Const(seq_offsets),
+        num_targets=vtc.Const(num_targets) if num_targets is not None else None,
+        Out=vtc.DuplicatedNoNeed.from_seed(seed),
+        stride_qm=x.stride(0),
+        stride_qh=x.stride(1),
+        stride_kn=keys.stride(0),
+        stride_kh=keys.stride(1),
+        stride_vn=values.stride(0),
+        stride_vh=values.stride(1),
+        stride_om=seed.stride(0),
+        stride_oh=seed.stride(1),
+        alpha=alpha,
+        Z=z,
+        AUTOTUNE_Z=prev_power_of_2(z),
+        H=heads,
+        MAX_SEQ_LEN=N,
+        AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(N),
+        DimQ=dim_q,
+        DimV=dim_v,
+        DeltaSize=0,
+        contextual_seq_len=contextual_seq_len,
+        max_attn_len=max_attn_len,
+        min_full_attn_seq_len=min_full_attn_seq_len,
+        HAS_MULTIPLE_TARGETS=num_targets is not None,
+        IS_DELTA_Q=False,
+        ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
+        BLOCK_D_Q=dim_q,
+        BLOCK_D_V=dim_v,
+        BLOCK_M=block,
+        BLOCK_N=block,
+        USE_TLX=False,
+        NUM_BUFFERS=1,
+        NUM_MMA_WARPS_PER_GROUP=1,
+        NUM_MMA_GROUPS=1,
+        HAS_CONTEXTUAL_SEQ_LEN=contextual_seq_len > 0,
+        HAS_MAX_ATTN_LEN=max_attn_len > 0,
+        HAS_MIN_FULL_ATTN_SEQ_LEN=min_full_attn_seq_len > 0,
+        HAS_SORT_BY_LENGTH_INDICES=sort_by_length_indices is not None,
+        ENABLE_TMA=False,
+        TMA_DESC_SIZE=_TMA_DESC_SIZE,
+        REPLAY_MAX=max(block, triton.next_power_of_2(N)),
+        REPLAY_Q=qtype,
+        num_warps=4,
+        num_stages=1,
+    )
+    # Preprocessing can supply strided views into one packed allocation.
+    dq.copy_(dx)
+    dk.copy_(dk32)
+    dv.copy_(dv32)
 
 
 @maybe_register_custom_op(
@@ -2895,98 +3001,24 @@ def triton_hstu_attention_bwd(
     num_softmax_heads: int,
     min_full_attn_seq_len: int = 0,
 ) -> None:
-    orig_dq, orig_dk, orig_dv = dq, dk, dv
-    dout = switch_to_contiguous_if_needed(dout)
-    dq = switch_to_contiguous_if_needed(dq)
-    dk = switch_to_contiguous_if_needed(dk)
-    dv = switch_to_contiguous_if_needed(dv)
-    if dout.shape[0] == 0:
-        orig_dq.zero_()
-        orig_dk.zero_()
-        orig_dv.zero_()
-        return
-    Z = seq_offsets.numel() - 1
-    _, H, DimQ = q.shape
-    _, _, DimV = v.shape
-    grid = lambda meta: (  # noqa E731
-        Z * H,
-        (triton.cdiv(N, meta["BLOCK_N"]) if meta["SEQUENCE_PARALLEL"] else 1),
+    _attention_backward(
+        _attention_vjp,
+        dout,
+        q,
+        k,
+        v,
+        dq,
+        dk,
+        dv,
+        seq_offsets,
+        num_targets,
+        N,
+        alpha,
+        max_attn_len,
+        contextual_seq_len,
+        sort_by_length_indices,
+        min_full_attn_seq_len,
     )
-    # The minimum size of BLOCK_M used in `_get_bw_configs`.
-    # TODO (linjianma): avoid hardcoding the value.
-    MIN_BLOCK_M = 16
-    lock = torch.empty(
-        (Z * H, triton.cdiv(N, MIN_BLOCK_M)),
-        dtype=torch.int32,
-        device=q.device,
-    )
-    AUTOTUNE_Z = prev_power_of_2(Z)
-    TMA_DESC_SIZE = 128
-    tma_workspace = None
-
-    def alloc_fn(size: int, align: int, stream: Optional[int]):
-        assert align == TMA_DESC_SIZE
-        return torch.empty(size, dtype=torch.int8, device="cuda")
-
-    # pyre-ignore [6]
-    triton.set_allocator(alloc_fn)
-
-    # Enable BufferOps on AMD
-    ENABLE_BUFFER_OPS_ASSUMES = torch.version.hip is not None
-    _hstu_attn_bwd[grid](
-        Q=q,
-        K=k,
-        V=v,
-        tma_workspace_ptr=tma_workspace,
-        sort_by_length_indices=sort_by_length_indices,
-        seq_offsets=seq_offsets,
-        num_targets=num_targets,
-        DOut=dout,
-        DQ=dq,
-        DK=dk,
-        DV=dv,
-        LOCK=lock,
-        stride_qm=q.stride(0),
-        stride_qh=q.stride(1),
-        stride_kn=k.stride(0),
-        stride_kh=k.stride(1),
-        stride_vn=v.stride(0),
-        stride_vh=v.stride(1),
-        stride_dom=dout.stride(0),
-        stride_doh=dout.stride(1),
-        stride_dqm=dq.stride(0),
-        stride_dqh=dq.stride(1),
-        stride_dkn=dk.stride(0),
-        stride_dkh=dk.stride(1),
-        stride_dvn=dv.stride(0),
-        stride_dvh=dv.stride(1),
-        alpha=alpha,
-        contextual_seq_len=contextual_seq_len,
-        max_attn_len=max_attn_len,
-        min_full_attn_seq_len=min_full_attn_seq_len,
-        Z=Z,
-        AUTOTUNE_Z=AUTOTUNE_Z,
-        H=H,
-        MAX_SEQ_LEN=N,
-        AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(N),
-        DimQ=DimQ,
-        DimV=DimV,
-        HAS_MULTIPLE_TARGETS=num_targets is not None,
-        HAS_CONTEXTUAL_SEQ_LEN=contextual_seq_len > 0,
-        HAS_MAX_ATTN_LEN=max_attn_len > 0,
-        HAS_MIN_FULL_ATTN_SEQ_LEN=min_full_attn_seq_len > 0,
-        ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
-        BLOCK_D_Q=DimQ,
-        BLOCK_D_V=DimV,
-        HAS_SORT_BY_LENGTH_INDICES=sort_by_length_indices is not None,
-        ENABLE_TMA=enable_tma,
-        TMA_DESC_SIZE=TMA_DESC_SIZE,
-        ENABLE_BUFFER_OPS_ASSUMES=ENABLE_BUFFER_OPS_ASSUMES,
-    )
-
-    copy_if_different_ptr(orig_dq, dq)
-    copy_if_different_ptr(orig_dk, dk)
-    copy_if_different_ptr(orig_dv, dv)
 
 
 @triton_hstu_attention_fwd.register_fake
@@ -3106,7 +3138,9 @@ class _AttentionFunction(torch.autograd.Function):
         None,
         None,
     ]:
-        with torch.inference_mode():
+        # Autograd may accumulate into a returned gradient in place,
+        # e.g. when Q, K and V share a leaf. Return ordinary tensors.
+        with torch.no_grad():
             q, k, v, seq_offsets = ctx.saved_tensors[:4]
             idx = 4
             if ctx.has_multiple_targets:
@@ -3207,41 +3241,19 @@ def triton_cached_hstu_mha(
     AUTOTUNE_Z = prev_power_of_2(Z)
     DELTA_L, H, DimQ = delta_q.shape
     DeltaSize = DELTA_L // Z
-    L, _, DimV = v.shape
+    DimV = v.size(2)
     out = torch.empty((DELTA_L, H, DimV), dtype=delta_q.dtype, device=delta_q.device)
 
-    TMA_DESC_SIZE = 128
     desc_q = delta_q
     desc_k = k
     desc_v = v
 
     if enable_tma and tensor_descriptor_tma:
-        dummy_block = [1, 1]
-        desc_q = TensorDescriptor(
-            delta_q,
-            shape=[DELTA_L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
-        desc_v = TensorDescriptor(
-            v,
-            shape=[L, H * DimV],
-            strides=[H * DimV, 1],
-            block_shape=dummy_block,
-        )
-        desc_k = TensorDescriptor(
-            k,
-            shape=[L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
+        desc_q = _attention_descriptor(delta_q)
+        desc_k = _attention_descriptor(k)
+        desc_v = _attention_descriptor(v)
 
-    def alloc_fn(size: int, align: int, stream: Optional[int]):
-        assert align == TMA_DESC_SIZE
-        return torch.empty(size, dtype=torch.int8, device="cuda")
-
-    # pyre-ignore [6]
-    triton.set_allocator(alloc_fn)
+    triton.set_allocator(_allocate_workspace)
     grid = lambda meta: (  # noqa E731
         triton.cdiv(DeltaSize, meta["BLOCK_M"]),
         Z * H,
@@ -3288,6 +3300,6 @@ def triton_cached_hstu_mha(
         HAS_MIN_FULL_ATTN_SEQ_LEN=False,
         HAS_SORT_BY_LENGTH_INDICES=False,
         ENABLE_TMA=enable_tma,
-        TMA_DESC_SIZE=TMA_DESC_SIZE,
+        TMA_DESC_SIZE=_TMA_DESC_SIZE,
     )
     return out

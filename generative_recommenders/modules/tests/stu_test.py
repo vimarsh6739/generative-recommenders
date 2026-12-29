@@ -348,6 +348,10 @@ class StuTest(unittest.TestCase):
         set_dev_mode(True)
         device = torch.device("cuda")
 
+        # A later training test compares FP32 results at the caller's
+        # original precision. Keep the cache test's TF32 setting local.
+        for backend in (torch.backends.cudnn, torch.backends.cuda.matmul):
+            self.addCleanup(setattr, backend, "allow_tf32", backend.allow_tf32)
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cuda.matmul.allow_tf32 = True
 

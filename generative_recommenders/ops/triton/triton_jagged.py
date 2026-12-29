@@ -3029,6 +3029,13 @@ def _helion_split_2d_jagged_kernel(
             tl.store(out_b_ptrs, slice_b, mask_b)
 
 
+_helion_split_vjp = vtc.autodiff(
+    _helion_split_2d_jagged_kernel,
+    fast_math=True,
+    zeroed_grad_args=("values_flat",),
+)
+
+
 class _HelionSplit2DJaggedFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -3047,8 +3054,6 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
             f"offsets_a={'None' if offsets_a is None else 'tensor'} "
             f"dense_size={dense_size}"
         )
-        B = offsets_a.shape[0] - 1
-        D = values.size(1)
 
         # TODO: maybe check if torch.compiler.is_compiling() and use index_select instead
         seq_len_a = int(offsets_a[-1].item())
@@ -3065,65 +3070,40 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
             skip_left=skip_left,
         )
 
-        ctx.save_for_backward(offsets_a, offsets_b)
+        ctx.save_for_backward(offsets_a, offsets_b, values)
         ctx.max_seq_len = max_seq_len
-        ctx.seq_len_a = seq_len_a
-        ctx.seq_len_b = seq_len_b
-        ctx.dense_size = dense_size
         ctx.skip_left = skip_left
-        ctx.B = B
-        ctx.D = D
         return values_a, values_b
 
     @staticmethod
-    def backward(ctx, *d_values) -> Tuple[torch.Tensor, None, None, None, None, None]:
-        offsets_a, offsets_b = ctx.saved_tensors
-        # The concat kernels index rows by stride(-2), so a non-contiguous grad
-        # silently reads the wrong memory (`.sum()` hands back a stride-0 view).
-        values_a = switch_to_contiguous_if_needed(d_values[0])
-        values_b = switch_to_contiguous_if_needed(d_values[1])
-        BLOCK_D = triton.next_power_of_2(ctx.D)
-        skip_left = ctx.skip_left
-        # Read the global once: it is mutable at runtime, and two disagreeing
-        # reads would drop the zero buffer while telling the kernel to expect one.
-        use_multirow = _should_use_multirow()
-
-        # Every concat path writes all of dvalues (multirow zero-fills the left
-        # under SKIP_LEFT; the fallback gets a real zero buffer), so empty is safe.
-        dvalues = torch.empty(
-            (ctx.seq_len_a + ctx.seq_len_b, ctx.D),
-            device=values_b.device,
-            dtype=values_b.dtype,
-        )
-        if skip_left and not use_multirow:
-            # The fallback concat really loads the left region; hand it real zeros.
-            concat_values_a = torch.zeros(
-                (ctx.seq_len_a, ctx.D),
-                device=values_b.device,
-                dtype=values_b.dtype,
+    def backward(ctx, da, db) -> Tuple[torch.Tensor, None, None, None, None, None]:
+        oa, ob, values = ctx.saved_tensors
+        values = values.contiguous()
+        dx = torch.zeros_like(values)
+        if values.numel():
+            rows, cols, warps, stages = _helion_split_config(values)
+            grid = ((oa.size(0) - 1) * triton.cdiv(ctx.max_seq_len, rows),)
+            _helion_split_vjp[grid](
+                vtc.Const(oa),
+                vtc.Const(ob),
+                vtc.Duplicated(values, dx),
+                _split_seed(da),
+                _split_seed(db),
+                ctx.max_seq_len,
+                values.size(1),
+                rows,
+                cols,
+                SKIP_LEFT=ctx.skip_left,
+                num_warps=warps,
+                num_stages=stages,
             )
-        else:
-            concat_values_a = values_a
+        return dx, None, None, None, None, None
 
-        _triton_concat_2D_jagged_internal(
-            values_a=concat_values_a,
-            values_b=values_b,
-            values_out=dvalues,
-            max_seq_len=ctx.max_seq_len,
-            B=ctx.B,
-            offsets_a=offsets_a,
-            offsets_b=offsets_b,
-            D=ctx.D,
-            dense_size=0,
-            stride_dense_batch=0,
-            n_prefix=0,
-            is_dense_a=False,
-            is_dense_b=False,
-            is_replace=False,
-            BLOCK_D=BLOCK_D,
-            skip_left=skip_left and use_multirow,
-        )
-        return dvalues, None, None, None, None, None
+
+def _helion_split_config(values):
+    if values.dtype == torch.float32:
+        return 64, 64, 4, 4
+    return 128, triton.next_power_of_2(values.size(1)), 32, 7
 
 
 def _helion_split_2D_jagged_impl(
@@ -3136,22 +3116,7 @@ def _helion_split_2D_jagged_impl(
     total_len_b: Optional[int] = None,
     skip_left: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    D = values.size(1)
-
-    # Select dtype-specific optimal parameters
-    if values.dtype == torch.float32:
-        # FP32-optimized parameters
-        block_size_0 = 64
-        block_size_1 = 64
-        num_warps = 4
-        num_stages = 4
-    else:
-        # BF16/FP16-optimized parameters
-        block_size_0 = 128
-        block_size_1 = triton.next_power_of_2(D)
-        num_warps = 32
-        num_stages = 7
-
+    block_size_0, block_size_1, num_warps, num_stages = _helion_split_config(values)
     return _helion_split_2d_jagged(
         values,
         max_seq_len,

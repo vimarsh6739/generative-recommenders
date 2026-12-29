@@ -93,7 +93,9 @@ class JaggedTest(unittest.TestCase):
         ops.set_split_concat_2d_jagged_lb_kernel(lb)
         for dtype in (torch.float32, torch.bfloat16):
             for mode in (
-                ["jagged", "skip"] if prefix or lb else ["jagged", "skip", "dense"]
+                ["jagged", "skip"]
+                if prefix or lb or helion
+                else ["jagged", "skip", "dense"]
             ):
                 left = [8, 0, 11, 17]
                 right = [4, 2, 3, 16] if mode != "dense" else [12] * len(left)
@@ -137,9 +139,7 @@ class JaggedTest(unittest.TestCase):
             for na, nb in ((0, 3), (5, 0), (0, 0)):
                 a = torch.randn(na, 7, device="cuda", requires_grad=True)
                 b = torch.randn(nb, 7, device="cuda", requires_grad=True)
-                y = ops.triton_concat_2D_jagged(
-                    5, a, b, offsets([na]), offsets([nb])
-                )
+                y = ops.triton_concat_2D_jagged(5, a, b, offsets([na]), offsets([nb]))
                 check_vjp((y,), (torch.cat((a, b)),), (a, b))
 
     def test_split_prefix(self):
@@ -153,3 +153,6 @@ class JaggedTest(unittest.TestCase):
 
     def test_split_lb(self):
         self.split(lb=True)
+
+    def test_helion_split(self):
+        self.split(helion=True)

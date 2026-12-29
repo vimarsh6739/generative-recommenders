@@ -28,6 +28,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.common import (
     switch_to_contiguous_if_needed,
     triton_autotune,
@@ -128,25 +129,14 @@ def _layer_norm_fwd(
     block_id = tl.program_id(0)
     start_row = block_id * BLOCK_N
 
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
+    tile_r = (start_row + tl.arange(0, BLOCK_N))[:, None]
+    tile_c = tl.arange(0, BLOCK_D)[None, :]
+    tile_mask = (tile_r < N) & (tile_c < D)
+    X_block_ptr = X + tile_r.to(tl.int64) * stride_x + tile_c
 
-    Y_block_ptr = tl.make_block_ptr(
-        base=Y,
-        shape=(N, D),
-        strides=(stride_y, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
+    Y_block_ptr = Y + tile_r.to(tl.int64) * stride_y + tile_c
 
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
+    x_block = tl.load(X_block_ptr, mask=tile_mask, other=0.0).to(
         tl.float32
     )
 
@@ -179,7 +169,7 @@ def _layer_norm_fwd(
     rstd = tl.expand_dims(rstd, 1)
     y = x_mean * rstd
 
-    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), mask=tile_mask)
 
 
 # Read once at import: each autotuner below is built with or without its prune.
@@ -793,6 +783,55 @@ def _(
     return y, out_mean, out_rstd
 
 
+def _norm_config(tuner, key, tensors):
+    # Backward is also a standalone custom op. Other forwards can run
+    # between the two calls, so never read the last global best_config.
+    # Triton's tuning key appends the dtypes in primal argument order.
+    lookup = (*key, *(str(t.dtype) for t in tensors))
+    config = getattr(tuner, "cache", {}).get(lookup)
+    return config.all_kwargs() if config is not None else None
+
+
+_ln_saved = vtc.autodiff(
+    _layer_norm_fwd.fn,
+    fast_math=True,
+    zeroed_grad_args=("X",),
+    saved_output_args=("Mean", "Rstd"),
+)
+_ln_combined = vtc.autodiff(_layer_norm_fwd.fn, fast_math=True, zeroed_grad_args=("X",))
+
+
+def _plain_norm_backward(dy, x, mean, rstd, eps, block_d):
+    n, d = x.shape
+    if not n:
+        return torch.empty_like(x)
+    config = _norm_config(_layer_norm_fwd, (block_d,), (x, x, mean, rstd))
+    saved = config is not None and x.is_contiguous()
+    if not saved:
+        # Standalone calls can lack the forward schedule. Recompute the
+        # statistics and disable their stores, keeping the originals intact.
+        config = dict(BLOCK_N=1, num_warps=min(max(block_d // 256, 1), 8))
+    x, dy = x.contiguous(), dy.contiguous()
+    dx = torch.zeros_like(x)
+    reverse = _ln_saved if saved else _ln_combined
+    reverse[(triton.cdiv(n, config["BLOCK_N"]),)](
+        vtc.Duplicated(x, dx),
+        vtc.DuplicatedNoNeed.from_seed(dy),
+        vtc.Const(mean),
+        vtc.Const(rstd),
+        n,
+        d,
+        eps,
+        x.stride(0),
+        dy.stride(0),
+        TRAINING=saved,
+        BLOCK_D=block_d,
+        COMPUTE_MEAN_AND_RSTD=True,
+        **config,
+    )
+    return dx
+
+
 @maybe_register_custom_op(
     "generative_recommenders::triton_weighted_layer_norm_bwd", mutates_args=()
 )
@@ -807,7 +846,6 @@ def _triton_weighted_layer_norm_bwd_impl(
     eps: float,
     BLOCK_D: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    num_warps: int = min(max(BLOCK_D // 256, 1), 8)
     if learnable:
         N, D = x.shape
         dx = torch.empty_like(x)
@@ -859,32 +897,9 @@ def _triton_weighted_layer_norm_bwd_impl(
         )
 
         return dx, dweight, dbias
-    else:
-        N, D = x.shape
-        dx = torch.empty_like(x)
-        # Return empty tensors as sentinels for None
-        dweight = torch.empty(0, dtype=x.dtype, device=x.device)
-        dbias = torch.empty(0, dtype=x.dtype, device=x.device)
-        if N == 0:
-            return dx, dweight, dbias
-        # pyre-ignore[28]
-        _layer_norm_bwd_dx[(N,)](
-            dx,
-            dy,
-            x,
-            mean,
-            rstd,
-            dx.stride(0),
-            dy.stride(0),
-            x.stride(0),
-            D,
-            eps,
-            # pyrefly: ignore [bad-argument-type]
-            BLOCK_D=BLOCK_D,
-            # pyrefly: ignore [unexpected-keyword]
-            num_warps=num_warps,
-        )
-        return dx, dweight, dbias
+    # The custom op uses empty sentinels for absent affine gradients.
+    dx = _plain_norm_backward(dy, x, mean, rstd, eps, BLOCK_D)
+    return dx, x.new_empty(0), x.new_empty(0)
 
 
 @_triton_weighted_layer_norm_bwd_impl.register_fake

@@ -365,14 +365,16 @@ def _ln_mul_dropout_fwd(
     else:
         mean = tl.sum(x, axis=0) / D
         x_mean = tl.where(cols < D, x - mean, 0.0)
-        tl.store(Mean + row, mean)
+        if Mean is not None:
+            tl.store(Mean + row, mean)
 
     # Compute variance
     _var = tl.zeros([BLOCK_D], dtype=tl.float32)
     _var += x_mean * x_mean
     var = tl.sum(_var, axis=0) / D
     rstd = 1 / tl.sqrt(var + eps)
-    tl.store(Rstd + row, rstd)
+    if Rstd is not None:
+        tl.store(Rstd + row, rstd)
 
     # Normalize and apply linear transformation
     mask = cols < D
@@ -1463,84 +1465,35 @@ def _triton_layer_norm_mul_dropout_bwd_impl(
             IS_RMS_NORM=use_rms_norm,
         )
 
-    dx = torch.empty_like(x)
-    du = torch.empty_like(u)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    tile_num = max(1, min(sms * 64, N // 4))
-    _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
-    dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    dbias = torch.empty((D,), dtype=weight.dtype, device=x.device)
-    if use_rms_norm:
-        # RMSNorm has no bias. The kernels below skip every DB read and write,
-        # so zero the output here rather than returning uninitialized memory;
-        # the caller returns None for the bias grad.
-        dbias.zero_()
-
-    # pyre-ignore[28]
-    _ln_mul_dropout_bwd_dx_du[(tile_num,)](
-        dx,
-        du,
+    # The single-row forward draws Philox values in the primal. Pass
+    # back the original seed, row spacing and random-number variant.
+    return _dropout_reverse(
+        _ln_mul_dropout_fwd,
         dy,
-        _dweight,
-        _dbias,
         x,
         u,
-        y if compute_y else None,
         weight,
         bias,
         mean,
         rstd,
-        dx.stride(0),
-        du.stride(0),
-        dy.stride(0),
-        x.stride(0),
-        u.stride(0),
-        y.stride(0) if compute_y else 0,
-        D,
-        eps,
-        seed,
-        dropout_ratio,
-        N=N,
-        # pyrefly: ignore [bad-argument-type]
+        y,
+        rms=use_rms_norm,
+        config=dict(num_warps=num_warps),
+        grid=(N,),
+        same_schedule=True,
+        D=D,
+        eps=eps,
+        seed=seed,
+        dropout_ratio=dropout_ratio,
         SILU_U=silu_u,
-        # pyrefly: ignore [bad-argument-type]
         BLOCK_D=BLOCK_D,
-        # pyrefly: ignore [bad-argument-type]
         TRAINING=training,
-        # pyrefly: ignore [bad-argument-type]
         CONCAT_U=concat_u,
-        # pyrefly: ignore [bad-argument-type]
         CONCAT_X=concat_x,
-        # pyrefly: ignore [bad-argument-type]
         MUL_U_ACTIVATION_TYPE=mul_u_activation_type,
-        # pyrefly: ignore [bad-argument-type]
-        COMPUTE_Y=compute_y,
-        # pyrefly: ignore [bad-argument-type]
         FAST_DROPOUT=COMPUTE_OUTPUT_LN_FAST_DROPOUT,
-        # pyrefly: ignore [bad-argument-type]
-        IS_RMS_NORM=use_rms_norm,
-        # pyrefly: ignore [unexpected-keyword]
-        num_warps=num_warps,
-    )
-
-    def grid(META):
-        return (triton.cdiv(D, META["BLOCK_D"]),)
-
-    blocks = triton.next_power_of_2(sms * 4)
-    BLOCK_D_bwd = triton.next_power_of_2(triton.cdiv(D, blocks))
-    BLOCK_D_bwd = min(max(BLOCK_D_bwd, 4), 128)
-    _ln_mul_dropout_bwd_dwdb[grid](
-        _dweight,
-        _dbias,
-        dweight,
-        dbias,
-        tile_num,
-        D,
-        BLOCK_D=BLOCK_D_bwd,
         IS_RMS_NORM=use_rms_norm,
     )
-    return dx, du, dweight, dbias, y
 
 
 @_triton_layer_norm_mul_dropout_bwd_impl.register_fake
@@ -2440,6 +2393,7 @@ class HSTUComputeOutputFunction(torch.autograd.Function):
                     silu_u=silu_u,
                     concat_u=concat_u,
                     concat_x=concat_x,
+                    mul_u_activation_type=mul_u_activation_type,
                     seed=seed,
                     use_rms_norm=use_rms_norm,
                 )

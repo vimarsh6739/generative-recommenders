@@ -58,6 +58,7 @@ class DropoutTest(unittest.TestCase):
         activation="none",
         compute_y=False,
         bf16=False,
+        inline=False,
     ):
         torch.manual_seed(973)
         prob, eps = 0.375, 1e-6
@@ -79,20 +80,26 @@ class DropoutTest(unittest.TestCase):
             mul_u_activation_type=activation,
             use_rms_norm=rms,
         )
-        with patch.object(ops, "is_sm100_plus", return_value=True):
+        with patch.object(ops, "is_sm100_plus", return_value=not inline):
             y, mean, rstd, block, warps, seed, mask = (
                 ops.triton_layer_norm_mul_dropout_fwd(
                     *inputs, seed=2**40 + 57, **options
                 )
             )
-        self.assertIsNotNone(mask)
-        keep = torch.cat(
-            [
-                (mask & (1 << j)) != 0
-                for j in range(int(concat_u) + int(concat_x), -1, -1)
-            ],
-            1,
-        )
+        if inline:
+            self.assertIsNone(mask)
+            # Hold the sampled mask fixed while differentiating. The
+            # paired benchmark also derives these bits from the seed.
+            keep = y != 0
+        else:
+            self.assertIsNotNone(mask)
+            keep = torch.cat(
+                [
+                    (mask & (1 << j)) != 0
+                    for j in range(int(concat_u) + int(concat_x), -1, -1)
+                ],
+                1,
+            )
         args = [a.double().requires_grad_() for a in inputs]
         a, b, w, c = args
         ref = apply_gate(
@@ -102,7 +109,9 @@ class DropoutTest(unittest.TestCase):
         check_result(y, ref)
         dy = torch.randn(n, y.shape[1] * 2, device="cuda", dtype=dtype)[:, ::2]
         expected = torch.autograd.grad(ref, args[:3] if rms else args, dy.double())
-        passive = [dy, y, rstd, mask]
+        passive = [dy, y, rstd]
+        if mask is not None:
+            passive.append(mask)
         if not rms:
             passive.append(mean)
         before = [a.clone() for a in passive]
@@ -139,3 +148,40 @@ class DropoutTest(unittest.TestCase):
         self.layer_case(53, 128, activation="silu")
         self.layer_case(57, 93, concat_x=True, rms=True)
         self.layer_case(523, 128, concat_u=True, rms=True, compute_y=True, bf16=True)
+
+    def test_inline_philox(self):
+        self.layer_case(61, 93, inline=True, activation="silu", compute_y=True)
+        self.layer_case(
+            83,
+            127,
+            inline=True,
+            concat_u=True,
+            concat_x=True,
+            activation="sigmoid",
+            compute_y=True,
+        )
+        self.layer_case(63, 128, inline=True, concat_u=True, rms=True)
+        with patch.object(ops, "COMPUTE_OUTPUT_LN_FAST_DROPOUT", True):
+            self.layer_case(79, 85, inline=True, concat_x=True, compute_y=True)
+            self.layer_case(
+                521, 128, inline=True, concat_u=True, concat_x=True, bf16=True
+            )
+
+    def test_inline_shared_cotangent(self):
+        # Autograd expands a scalar seed along both axes in the sum case.
+        torch.manual_seed(102)
+        inputs = [
+            torch.randn(*shape, device="cuda", requires_grad=True)
+            for shape in ((71, 93), (71, 93), (93,), (93,))
+        ]
+        x, u, w, b = [a.detach().double().requires_grad_() for a in inputs]
+        ref = normalized(x, w, b, False, 1e-6) * u
+        expected = torch.autograd.grad(ref.sum(), (x, u, w, b))
+        y = ops.LayerNormMulDropoutFunction.apply(
+            *inputs, 1e-6, 0.0, True, False, False, 42, False
+        )
+        check_result(y, ref)
+        for grad, target in zip(
+            torch.autograd.grad(y.sum(), inputs), expected, strict=True
+        ):
+            check_result(grad, target)

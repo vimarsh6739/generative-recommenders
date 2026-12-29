@@ -1356,7 +1356,7 @@ def _dropout_reverse(
     # output consumes its seed, so give that variant a private copy.
     output = (
         vtc.Duplicated(y, dy.clone())
-        if y.numel()
+        if y is not None and y.numel()
         else vtc.DuplicatedNoNeed.from_seed(dy)
     )
     reverse[grid](
@@ -1758,9 +1758,13 @@ def _group_norm_mul_dropout_fwd(
     _var += x_mean * x_mean
     var = tl.sum(_var, axis=1) / D
     var = tl.ravel(var)
-    rstd = 1 / tl.sqrt(var + eps)
-    tl.store(Mean + row * Heads + heads, mean, mask=mask_h)
-    tl.store(Rstd + row * Heads + heads, rstd, mask=mask_h)
+    # Use one reciprocal square root, as in PyTorch group_norm. Rounding
+    # sqrt first can move a gated BF16 value across a rounding midpoint.
+    rstd = tl.rsqrt(var + eps)
+    if Mean is not None:
+        tl.store(Mean + row * Heads + heads, mean, mask=mask_h)
+    if Rstd is not None:
+        tl.store(Rstd + row * Heads + heads, rstd, mask=mask_h)
 
     # Normalize and apply linear transformation
     y = x_mean * rstd[:, None]  # pyre-ignore [16]
@@ -2068,7 +2072,7 @@ def triton_group_norm_mul_dropout_bwd(
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
 ]:
     y = None
-    N, dim = x.shape
+    N = x.shape[0]
     if compute_y:
         if concat_ux:
             y = torch.empty(
@@ -2084,71 +2088,31 @@ def triton_group_norm_mul_dropout_bwd(
             torch.zeros_like(bias),
             y,
         )
-    dx = torch.empty_like(x)
-    du = torch.empty_like(u)
-    if dim <= 1024:
-        GROUP_N = 256 * 8
-    elif dim <= 4096:
-        GROUP_N = 128 * 8
-    elif dim <= 8192:
-        GROUP_N = 96 * 8
-    else:
-        GROUP_N = 64 * 8
-    GROUP_N = N if GROUP_N > N else GROUP_N
-    _dweight = torch.zeros((GROUP_N, num_heads), dtype=torch.float32, device=x.device)
-    _dbias = torch.zeros((GROUP_N, num_heads), dtype=torch.float32, device=x.device)
-    dweight = torch.empty((num_heads,), dtype=weight.dtype, device=x.device)
-    dbias = torch.empty((num_heads,), dtype=weight.dtype, device=x.device)
-    # pyre-ignore[28]
-    _group_norm_mul_dropout_bwd_dx_du[(N,)](
-        dx,
-        du,
+    return _dropout_reverse(
+        _group_norm_mul_dropout_fwd,
         dy,
-        _dweight,
-        _dbias,
         x,
         u,
-        y,
         weight,
         bias,
         mean,
         rstd,
-        dx.stride(0),
-        du.stride(0),
-        dy.stride(0),
-        x.stride(0),
-        u.stride(0),
-        y.stride(0) if compute_y else 0,  # pyre-ignore [16]
-        linear_dim,
-        num_heads,
-        eps,
-        seed,
-        dropout_ratio,
-        # pyrefly: ignore [bad-argument-type]
+        y,
+        rms=False,
+        config=dict(num_warps=num_warps),
+        grid=(N,),
+        same_schedule=True,
+        D=linear_dim,
+        Heads=num_heads,
+        eps=eps,
+        seed=seed,
+        dropout_ratio=dropout_ratio,
         SILU_U=silu_u,
-        # pyrefly: ignore [bad-argument-type]
-        GROUP_N=GROUP_N,
-        # pyrefly: ignore [bad-argument-type]
         BLOCK_D=BLOCK_D,
-        # pyrefly: ignore [bad-argument-type]
         BLOCK_H=BLOCK_H,
-        # pyrefly: ignore [bad-argument-type]
         TRAINING=training,
-        # pyrefly: ignore [bad-argument-type]
         CONCAT_UX=concat_ux,
-        # pyrefly: ignore [bad-argument-type]
-        COMPUTE_Y=compute_y,
-        # pyrefly: ignore [unexpected-keyword]
-        num_warps=num_warps,
     )
-    _group_norm_bwd_dwdb[(num_heads,)](
-        _dweight,
-        _dbias,
-        dweight,
-        dbias,
-        GROUP_N,
-    )
-    return dx, du, dweight, dbias, y
 
 
 def _get_bwd_dwdb_configs() -> List[triton.Config]:

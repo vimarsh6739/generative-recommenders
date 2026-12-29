@@ -185,3 +185,57 @@ class DropoutTest(unittest.TestCase):
             torch.autograd.grad(y.sum(), inputs), expected, strict=True
         ):
             check_result(grad, target)
+
+    def test_group_dropout(self):
+        torch.manual_seed(110)
+        for n, h, d, concat in ((75, 3, 47, False), (319, 4, 32, True)):
+            x, u = [
+                torch.randn(n, h * d + 4, device="cuda")[:, : h * d] for _ in range(2)
+            ]
+            weight, bias = [torch.randn(h, device="cuda") for _ in range(2)]
+            inputs = x, u, weight, bias
+            args = dict(
+                eps=1e-6,
+                dropout_ratio=0.375,
+                training=True,
+                silu_u=True,
+                concat_ux=concat,
+                num_heads=h,
+                linear_dim=d,
+            )
+            y, mean, rstd, bd, bh, nw, seed = ops.triton_group_norm_mul_dropout_fwd(
+                *inputs, seed=42, **args
+            )
+            oracle = [t.double().requires_grad_() for t in inputs]
+            a, b, w, c = oracle
+            norm = torch.nn.functional.group_norm(a.reshape(n, h, d), h, w, c, 1e-6)
+            gate = torch.nn.functional.silu(b)
+            expected = norm.reshape(n, h * d) * gate
+            if concat:
+                expected = torch.cat([gate, a, expected], 1)
+            expected = expected * (y != 0) / 0.625
+            check_result(y, expected)
+            dy = torch.randn(n, y.shape[1] * 2, device="cuda")[:, ::2]
+            grads = torch.autograd.grad(expected, oracle, dy.double())
+            saved = [t.clone() for t in (*inputs, dy, mean, rstd)]
+            for need in (True, False):
+                *actual, replay = ops.triton_group_norm_mul_dropout_bwd(
+                    dy,
+                    *inputs,
+                    mean,
+                    rstd,
+                    bd,
+                    bh,
+                    nw,
+                    seed=seed,
+                    compute_y=need,
+                    **args,
+                )
+                if need:
+                    check_result(replay, expected)
+                else:
+                    self.assertIsNone(replay)
+                for grad, target in zip(actual, grads, strict=True):
+                    check_result(grad, target)
+            for t, value in zip((*inputs, dy, mean, rstd), saved, strict=True):
+                torch.testing.assert_close(t, value, atol=0, rtol=0)

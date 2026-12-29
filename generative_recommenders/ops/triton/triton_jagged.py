@@ -2141,13 +2141,17 @@ def _split_backward(ctx, values, oa, ob, da, db):
         kernel = _split_prefix_vjp
         options = dict(n_prefix_to_B=ctx.n_prefix_to_right)
     else:
-        kernel = _split_vjp
+        kernel = _split_multi_vjp if ctx.multirow else _split_vjp
         options = dict(
             DenseSize=ctx.dense_size,
             IS_DENSE_A=ctx.is_dense_a,
             IS_DENSE_B=ctx.is_dense_b,
             IS_REPLACE=False,
         )
+    if ctx.multirow:
+        options.update(ctx.config.all_kwargs())
+        options["SKIP_LEFT"] = ctx.skip_left
+        grid = (triton.cdiv(ctx.max_seq_len, options["BLOCK_N"]), ctx.B)
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
@@ -2296,6 +2300,8 @@ class _Split2DJaggedFunction(torch.autograd.Function):
             values_b = values_b.reshape(B, dense_size, D)
         ctx.save_for_backward(offsets_a, offsets_b, values)
         ctx.multirow = _should_use_multirow()
+        if ctx.multirow and not use_lb and not n_prefix_to_right:
+            ctx.config = split_2D_jagged_multirow.best_config
         ctx.max_seq_len = max_seq_len
         # From a shape: stays an int even when seq_len_a/b are device tensors.
         ctx.num_rows = values.size(0)
@@ -2314,7 +2320,7 @@ class _Split2DJaggedFunction(torch.autograd.Function):
         ctx, *d_values
     ) -> Tuple[torch.Tensor, None, None, None, None, None, None, None, None, None]:
         offsets_a, offsets_b, values = ctx.saved_tensors
-        if not ctx.use_lb and not ctx.multirow:
+        if not ctx.use_lb and not (ctx.multirow and ctx.n_prefix_to_right):
             dx = _split_backward(ctx, values, offsets_a, offsets_b, *d_values)
             return dx, None, None, None, None, None, None, None, None, None
         is_dense_a, is_dense_b = ctx.is_dense_a, ctx.is_dense_b
@@ -2811,37 +2817,37 @@ def split_2D_jagged_w_prefix_multirow(
     start_n = off_block_n * BLOCK_N
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, BLOCK_D)
-    if start_n >= seq_len:
-        return
-    valid_mask = offs_n < seq_len
+    # Keep the guard structured when Triton inlines this helper for AD.
+    if start_n < seq_len:
+        valid_mask = offs_n < seq_len
 
-    in_ptrs = (
-        JaggedIn
-        + (seq_start + offs_n[:, None]).to(tl.int64) * stride_id
-        + offs_d[None, :]
-    )
-
-    v = tl.load(in_ptrs, mask=valid_mask[:, None] & (offs_d[None, :] < D), other=0.0)
-
-    to_a_mask = (offs_n < out_seq_b_start) & (offs_n >= n_prefix_to_B) & valid_mask
-    to_b_mask = ~to_a_mask & valid_mask
-
-    if not SKIP_LEFT:
-        off_a = offs_n - n_prefix_to_B
-        out_a_ptrs = (
-            OutA
-            + (off_a[:, None] + seq_start_a).to(tl.int64) * stride_ad
+        in_ptrs = (
+            JaggedIn
+            + (seq_start + offs_n[:, None]).to(tl.int64) * stride_id
             + offs_d[None, :]
         )
-        tl.store(out_a_ptrs, v, mask=to_a_mask[:, None] & (offs_d[None, :] < D))
 
-    prefix_mask = offs_n < n_prefix_to_B
+        v = tl.load(in_ptrs, mask=valid_mask[:, None] & (offs_d[None, :] < D), other=0.0)
 
-    off_b = tl.where(prefix_mask, offs_n, offs_n - out_seq_b_start + n_prefix_to_B)
-    out_b_ptrs = (
-        OutB + (off_b[:, None] + seq_start_b).to(tl.int64) * stride_bd + offs_d[None, :]
-    )
-    tl.store(out_b_ptrs, v, mask=to_b_mask[:, None] & (offs_d[None, :] < D))
+        to_a_mask = (offs_n < out_seq_b_start) & (offs_n >= n_prefix_to_B) & valid_mask
+        to_b_mask = ~to_a_mask & valid_mask
+
+        if not SKIP_LEFT:
+            off_a = offs_n - n_prefix_to_B
+            out_a_ptrs = (
+                OutA
+                + (off_a[:, None] + seq_start_a).to(tl.int64) * stride_ad
+                + offs_d[None, :]
+            )
+            tl.store(out_a_ptrs, v, mask=to_a_mask[:, None] & (offs_d[None, :] < D))
+
+        prefix_mask = offs_n < n_prefix_to_B
+
+        off_b = tl.where(prefix_mask, offs_n, offs_n - out_seq_b_start + n_prefix_to_B)
+        out_b_ptrs = (
+            OutB + (off_b[:, None] + seq_start_b).to(tl.int64) * stride_bd + offs_d[None, :]
+        )
+        tl.store(out_b_ptrs, v, mask=to_b_mask[:, None] & (offs_d[None, :] < D))
 
 
 @triton_autotune(
@@ -2927,6 +2933,11 @@ def split_2D_jagged_jagged_w_prefix_multirow(
         IS_REPLACE=False,
         SKIP_LEFT=SKIP_LEFT,
     )
+
+
+_split_multi_vjp = vtc.autodiff(
+    split_2D_jagged_multirow.fn, fast_math=True, zeroed_grad_args=("JaggedIn",)
+)
 
 
 def triton_jagged_dense_broadcast_add(

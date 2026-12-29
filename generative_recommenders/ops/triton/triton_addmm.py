@@ -703,7 +703,10 @@ def _addmm_persistent_tile_body(
 
 @triton_autotune(
     configs=get_triton_persistent_configs(pre_hook=_addmm_tma_set_block_size_hook),
-    key=["M", "N", "K", "WARP_SPECIALIZE"],
+    # TensorDescriptor has no dtype attribute for Triton's automatic key.
+    # A tile that fits a BF16 vector bias can exceed shared memory with a
+    # BF16 matrix bias or with FP32 inputs. Keep all original candidates.
+    key=["M", "N", "K", "WARP_SPECIALIZE", "BROADCAST_Y", "DESCRIPTOR_DTYPES"],
     prune_configs_by={"early_config_prune": _prune_persistent_autows_configs},
 )
 @triton.jit
@@ -730,6 +733,7 @@ def _addmm_fwd_tma_persistent(
     SEPARATE_EPILOGUE_STORE: tl.constexpr,
     ADD_IN_BIAS_DTYPE: tl.constexpr,
     STATIC_TILES: tl.constexpr = False,
+    DESCRIPTOR_DTYPES: tl.constexpr = None,
 ):
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -1647,6 +1651,7 @@ def triton_addmm_fwd_tma_persistent(
         NUM_SMS=NUM_SMS,
         USE_META_WS=_meta_ws,
         ADD_IN_BIAS_DTYPE=add_in_bias_dtype,
+        DESCRIPTOR_DTYPES=f"{x.dtype},{w.dtype},{y.dtype}",
     )
     return z
 

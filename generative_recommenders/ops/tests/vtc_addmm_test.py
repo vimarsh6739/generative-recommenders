@@ -89,6 +89,9 @@ class AddmmTest(unittest.TestCase):
         torch.manual_seed(82)
         # Exercise a partial row tile, a broadcast, and a second wave.
         for m, n, k, vector, dtype in [
+            # Same shape and warp specialization, distinct TMA requirements.
+            (131, 144, 80, True, torch.bfloat16),
+            (131, 144, 80, False, torch.bfloat16),
             (131, 144, 80, True, torch.float32),
             (131, 144, 80, False, torch.float16),
             (1541, 320, 64, True, torch.float16),
@@ -117,5 +120,21 @@ class AddmmTest(unittest.TestCase):
                 error = (got.detach().double() - want.detach()).norm()
                 self.assertLessEqual(
                     float(error / want.detach().norm()),
-                    1e-5 if dtype == torch.float32 else 0.002,
+                    {torch.float32: 1e-5, torch.float16: 0.002, torch.bfloat16: 0.008}[
+                        dtype
+                    ],
                 )
+
+        # Do not allow a coincidentally small winning tile to mask reuse.
+        variants = {
+            (key[4], key[5])
+            for key in generic._addmm_fwd_tma_persistent.cache
+            if key[:4] == (131, 144, 80, False)
+        }
+        for vector, dtype in (
+            (True, torch.bfloat16),
+            (False, torch.bfloat16),
+            (True, torch.float32),
+            (False, torch.float16),
+        ):
+            self.assertIn((vector, f"{dtype},{dtype},{dtype}"), variants)

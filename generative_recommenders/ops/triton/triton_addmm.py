@@ -29,6 +29,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.ops.utils import is_sm100_plus, maybe_register_custom_op
 
 try:
@@ -1878,20 +1879,119 @@ def triton_addmm_fwd_fake(
     return torch.empty((M, N), device=x.device, dtype=x.dtype)
 
 
+# Bind the K loop bound for reverse without changing the primal signature,
+# layout choices or autotuning. The reverse of a large tuned tile can
+# exceed the shared-memory budget, so use a fixed 32 x 64 x 32 schedule.
+_addmm_primal = _addmm_fwd.fn
+
+
+@triton.jit
+def _addmm_fwd_static(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    z_ptr,
+    M,
+    N,
+    K: tl.constexpr,
+    BROADCAST_Y: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
+):
+    _addmm_primal(
+        x_ptr,
+        w_ptr,
+        y_ptr,
+        z_ptr,
+        M,
+        N,
+        K,
+        K,
+        1,
+        N,
+        1,
+        0 if BROADCAST_Y else N,
+        1,
+        N,
+        1,
+        BLOCK_M=32,
+        BLOCK_N=64,
+        BLOCK_K=32,
+        GROUP_M=8,
+        ALLOW_TF32=ALLOW_TF32,
+        BROADCAST_Y=BROADCAST_Y,
+        ADD_IN_BIAS_DTYPE=False,
+    )
+
+
+_addmm_vjp = vtc.autodiff(
+    _addmm_fwd_static,
+    fast_math=True,
+    zeroed_grad_args=("x_ptr", "w_ptr", "y_ptr"),
+)
+
+
+def _launch_addmm_vjp(
+    reverse,
+    x,
+    w,
+    y,
+    dz,
+    is_y_1d,
+    allow_tf32,
+):
+    m, k = x.shape
+    n = w.shape[1]
+    # The low-level preprocessing callers do not save the additive input.
+    # Its value is immaterial to the VJP. Use a real, disjoint zero input
+    # in that case, with exactly the same broadcast semantics.
+    if y is None:
+        y = dz.new_zeros((n,) if is_y_1d else (m, n))
+    if m == 0 or n == 0:
+        return torch.zeros_like(x), torch.zeros_like(w), torch.zeros_like(y)
+
+    # Different tiles contribute to the same input. Accumulate in FP32
+    # before the final conversion, including for the broadcast bias.
+    x32, w32, y32 = (a.float().contiguous() for a in (x, w, y))
+    if not k:
+        # The K loop makes no loads. Keep non-null, independent addresses
+        # for the omitted-output check and slice off the dummy storage.
+        x32 = x32.new_zeros(m, 1)
+        w32 = w32.new_zeros(1, n)
+    dx, dw, dy = (torch.zeros_like(a) for a in (x32, w32, y32))
+    grid = (triton.cdiv(m, 32), triton.cdiv(n, 64))
+    reverse[grid](
+        vtc.Duplicated(x32, dx),
+        vtc.Duplicated(w32, dw),
+        vtc.Duplicated(y32, dy),
+        vtc.DuplicatedNoNeed.from_seed(dz.contiguous()),
+        m,
+        n,
+        k,
+        is_y_1d,
+        allow_tf32,
+        num_warps=4,
+        num_stages=2,
+    )
+    return dx[:, :k].to(x.dtype), dw[:k].to(w.dtype), dy.to(y.dtype)
+
+
 def triton_addmm_bwd(
     x: torch.Tensor,
     w: torch.Tensor,
     dz: torch.Tensor,
     is_y_1d: bool,
+    y: Optional[torch.Tensor] = None,
+    allow_tf32: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if is_y_1d:
-        dy = torch.sum(dz, dim=0)
-    else:
-        dy = dz
-    dw = torch.mm(x.t(), dz)
-    dx = torch.mm(dz, w.t())
-
-    return dx, dw, dy
+    return _launch_addmm_vjp(
+        _addmm_vjp,
+        x,
+        w,
+        y,
+        dz,
+        is_y_1d,
+        torch.backends.cuda.matmul.allow_tf32 if allow_tf32 is None else allow_tf32,
+    )
 
 
 @maybe_register_custom_op(
@@ -1933,8 +2033,8 @@ class _AddMmFunction(torch.autograd.Function):
         w: torch.Tensor,
         y: torch.Tensor,
     ) -> torch.Tensor:
-        ctx.save_for_backward(x, w)
-        ctx.is_y_1d = y.dim() == 1
+        ctx.save_for_backward(x, w, y)
+        ctx.allow_tf32 = torch.backends.cuda.matmul.allow_tf32
         if is_sm100_plus() and TMA_AVAILABLE and _check_tma_alignment(x, w, y):
             if x.dtype == torch.float32 or not HAS_TLX:
                 return triton_addmm_fwd_tma_persistent(x, w, y, warp_specialize=True)
@@ -1950,8 +2050,8 @@ class _AddMmFunction(torch.autograd.Function):
     def backward(
         ctx, dz: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        (x, w) = ctx.saved_tensors
-        return triton_addmm_bwd(x, w, dz, ctx.is_y_1d)
+        x, w, y = ctx.saved_tensors
+        return triton_addmm_bwd(x, w, dz, y.dim() == 1, y, ctx.allow_tf32)
 
 
 def triton_addmm(

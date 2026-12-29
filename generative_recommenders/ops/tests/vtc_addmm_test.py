@@ -1,0 +1,58 @@
+"""Exercise the training API, including the legacy bias-free backward call."""
+
+import unittest
+
+import torch
+from generative_recommenders.ops.triton import triton_addmm as generic
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class AddmmTest(unittest.TestCase):
+    def check_mm(self, op, dtype, vector, m=83, k=99, n=127):
+        torch.manual_seed(19)
+        x, w = (
+            torch.randn(s, device="cuda", dtype=dtype).t().requires_grad_()
+            for s in ((k, m), (n, k))
+        )
+        y = torch.randn(
+            (n,) if vector else (m, n), device="cuda", dtype=dtype, requires_grad=True
+        )
+        leaves = (x, w, y)
+        operand = [v.detach().double().requires_grad_() for v in leaves]
+        ref = operand[0] @ operand[1] + operand[2]
+        out = op.triton_addmm(y, x, w)
+
+        def check(actual, expected):
+            error = (actual.detach().double() - expected.detach()).norm()
+            limit = {torch.float32: 1e-5, torch.float16: 0.002, torch.bfloat16: 0.008}[
+                dtype
+            ]
+            self.assertLessEqual(
+                float(error / expected.detach().norm().clamp_min(1e-15)), limit
+            )
+
+        check(out, ref)
+        for seed in (
+            torch.randn(n, m, device=x.device, dtype=dtype).t(),
+            torch.zeros_like(out),
+        ):
+            saved = seed.clone()
+            actual = torch.autograd.grad(out, leaves, seed, retain_graph=True)
+            expected = torch.autograd.grad(
+                ref, operand, seed.double(), retain_graph=True
+            )
+            legacy = op.triton_addmm_bwd(x, w, seed, vector)
+            for got, indirect, want in zip(actual, legacy, expected, strict=True):
+                check(got, want)
+                check(indirect, want)
+            torch.testing.assert_close(seed, saved, rtol=0, atol=0)
+
+    def test_matrix(self):
+        self.check_mm(generic, torch.float32, False)
+
+    def test_vector(self):
+        self.check_mm(generic, torch.bfloat16, True)
+
+    def test_empty(self):
+        self.check_mm(generic, torch.float32, True, m=0)
+        self.check_mm(generic, torch.float32, True, k=0)

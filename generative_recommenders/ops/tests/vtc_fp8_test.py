@@ -1,6 +1,7 @@
 """Check the active full-precision outputs and the passive FP8 encodings."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 from generative_recommenders.ops.triton import triton_fp8 as fp8
@@ -188,10 +189,20 @@ class FP8DerivativeTest(unittest.TestCase):
                 recompute_y_in_backward=recompute,
             )
             compare(result, quantized)
-            for actual, expected in zip(
-                torch.autograd.grad(result, values, seed), ref, strict=True
-            ):
-                compare(actual, expected)
+            for factor in (1, 0, 1):
+                with patch.object(
+                    torch,
+                    "mm",
+                    side_effect=AssertionError("unexpected projection backward"),
+                ):
+                    grads = torch.autograd.grad(
+                        result,
+                        values,
+                        seed if factor else torch.zeros_like(seed),
+                        retain_graph=True,
+                    )
+                for actual, expected in zip(grads, ref, strict=True):
+                    compare(actual, expected * factor)
 
     def test_addmm_training_surrogate(self):
         torch.manual_seed(817)

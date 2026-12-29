@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -27,6 +28,7 @@ import triton
 import triton.language as tl
 import vtc
 from generative_recommenders.common import switch_to_contiguous_if_needed
+from generative_recommenders.ops.triton.triton_addmm import _bind_mm_input
 from generative_recommenders.ops.triton.triton_layer_norm import (
     _affine_accumulator_dtype,
 )
@@ -855,34 +857,44 @@ def triton_fp8_rowwise_addmm_fwd(
     return output
 
 
-_fp8_surrogate_vjp = vtc.autodiff(
-    _fp8_rowwise_addmm_kernel.fn,
-    fast_math=True,
-    zeroed_grad_args=("A", "B", "BIAS"),
-)
+@lru_cache(maxsize=None)
+def _fp8_surrogate_vjp(active):
+    names = ("A", "B", "BIAS")
+    return vtc.autodiff(
+        _fp8_rowwise_addmm_kernel.fn,
+        fast_math=True,
+        zeroed_grad_args=tuple(name for name, take in zip(names, active) if take),
+    )
 
 
-def _full_precision_addmm_vjp(grad, bias, mat1, mat2, fast):
+def _full_precision_addmm_vjp(
+    grad, bias, mat1, mat2, fast, *, active=(True, True, True)
+):
     """Follow the training surrogate, which ignores the quantization step."""
     rows, width = grad.shape
     k = mat1.shape[-1]
     if not rows or not width:
-        return tuple(torch.zeros_like(t) for t in (bias, mat1, mat2))
+        return tuple(
+            torch.zeros_like(t) if need else None
+            for t, need in ((bias, active[2]), (mat1, active[0]), (mat2, active[1]))
+        )
     # Mat2 arrives as K x N. Address it by column first like the packed
     # operand, and give its shadow the same contiguous layout as mat2.
     a, b, c, dc = (t.float().contiguous() for t in (mat1, mat2, bias, grad))
-    da, db, dbias = (torch.zeros_like(t) for t in (a, b, c))
+    lhs, da = _bind_mm_input(a, active[0])
+    rhs, db = _bind_mm_input(b, active[1])
+    addend, dbias = _bind_mm_input(c, active[2])
     bm, bn, bk = 64, 64, 32
     tiles = triton.cdiv(rows, bm) * triton.cdiv(width, bn)
     sms = torch.cuda.get_device_properties(grad.device).multi_processor_count
     matrix = bias.ndim == 2
-    _fp8_surrogate_vjp[(min(tiles, sms),)](
-        vtc.Duplicated(a, da),
-        vtc.Duplicated(b, db),
+    _fp8_surrogate_vjp(active)[(min(tiles, sms),)](
+        lhs,
+        rhs,
         vtc.DuplicatedNoNeed.from_seed(dc),
         None,
         None,
-        vtc.Duplicated(c, dbias),
+        addend,
         rows,
         width,
         k,
@@ -908,7 +920,11 @@ def _full_precision_addmm_vjp(grad, bias, mat1, mat2, fast):
         num_warps=4,
         num_stages=2,
     )
-    return dbias.to(bias.dtype), da.to(mat1.dtype), db.to(mat2.dtype)
+    return (
+        dbias.to(bias.dtype) if dbias is not None else None,
+        da.to(mat1.dtype) if da is not None else None,
+        db.to(mat2.dtype) if db is not None else None,
+    )
 
 
 class _TritonFP8Addmm(torch.autograd.Function):

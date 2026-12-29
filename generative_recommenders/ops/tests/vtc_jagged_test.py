@@ -188,3 +188,38 @@ class JaggedTest(unittest.TestCase):
 
     def test_tensor_concat(self):
         self.tensor_concat(False)
+
+    def tensor_split(self, multi):
+        for dense, prefix in ((True, 0), (False, 2)):
+            lengths = [8, 8, 8] if dense else [8, 0, 11]
+            right = [4, 3, 17]
+            n, m = sum(lengths), sum(right)
+            x = torch.randn(n + m, 35, device="cuda", requires_grad=True)
+            oa, ma = (None, 8) if dense else (offsets(lengths), None)
+            ob = offsets(right)
+            a, b = [], []
+            pos = 0
+            for left, r in zip(lengths, right, strict=True):
+                end = pos + left + r
+                a.append(x[pos + prefix : pos + prefix + left])
+                b.extend((x[pos : pos + prefix], x[pos + prefix + left : end]))
+                pos = end
+            a, b = torch.cat(a), torch.cat(b)
+            args = (28, x, n, m, ma, None, oa, ob)
+            with patch.object(tensor, "is_sm100_plus", return_value=multi):
+                actual = tensor.triton_split_2D_jagged(*args, prefix)
+                check_vjp(actual, (a, b), (x,))
+            if multi and not prefix:
+                actual = tensor.triton_split_2D_jagged_multirow(*args)
+                check_vjp(actual, (a, b), (x,))
+            if multi and not dense:
+                actual = tensor.triton_split_2D_jagged_multirow(*args, True)
+                keep = []
+                pos = 0
+                for left, r in zip(lengths, right, strict=True):
+                    keep.append(x[pos + left : pos + left + r])
+                    pos += left + r
+                check_vjp(actual, (a[:0], torch.cat(keep)), (x,))
+
+    def test_tensor_split_multi(self):
+        self.tensor_split(True)

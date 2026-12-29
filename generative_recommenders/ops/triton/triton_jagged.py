@@ -2138,7 +2138,7 @@ def _split_backward(ctx, values, oa, ob, da, db):
         da = db.new_zeros((values.size(0) - db.numel() // ctx.D, ctx.D))
     grid = (ctx.max_seq_len, ctx.B)
     if ctx.n_prefix_to_right:
-        kernel = _split_prefix_vjp
+        kernel = _split_prefix_multi_vjp if ctx.multirow else _split_prefix_vjp
         options = dict(n_prefix_to_B=ctx.n_prefix_to_right)
     else:
         kernel = _split_multi_vjp if ctx.multirow else _split_vjp
@@ -2300,11 +2300,14 @@ class _Split2DJaggedFunction(torch.autograd.Function):
             values_b = values_b.reshape(B, dense_size, D)
         ctx.save_for_backward(offsets_a, offsets_b, values)
         ctx.multirow = _should_use_multirow()
-        if ctx.multirow and not use_lb and not n_prefix_to_right:
-            ctx.config = split_2D_jagged_multirow.best_config
+        if ctx.multirow and not use_lb:
+            forward = (
+                split_2D_jagged_jagged_w_prefix_multirow
+                if n_prefix_to_right
+                else split_2D_jagged_multirow
+            )
+            ctx.config = forward.best_config
         ctx.max_seq_len = max_seq_len
-        # From a shape: stays an int even when seq_len_a/b are device tensors.
-        ctx.num_rows = values.size(0)
         ctx.is_dense_a = is_dense_a
         ctx.is_dense_b = is_dense_b
         ctx.dense_size = dense_size
@@ -2320,71 +2323,19 @@ class _Split2DJaggedFunction(torch.autograd.Function):
         ctx, *d_values
     ) -> Tuple[torch.Tensor, None, None, None, None, None, None, None, None, None]:
         offsets_a, offsets_b, values = ctx.saved_tensors
-        if not ctx.use_lb and not (ctx.multirow and ctx.n_prefix_to_right):
-            dx = _split_backward(ctx, values, offsets_a, offsets_b, *d_values)
-            return dx, None, None, None, None, None, None, None, None, None
-        is_dense_a, is_dense_b = ctx.is_dense_a, ctx.is_dense_b
-        values_a, values_b = d_values
-        BLOCK_D = triton.next_power_of_2(ctx.D)
-        skip_left = getattr(ctx, "skip_left", False)
-        # Every concat path below writes all of dvalues: the multirow kernel stores
-        # zeros over the left region under SKIP_LEFT, and the single-row fallback
-        # gets a real zero buffer as ValuesA. So an uninitialized buffer is fine.
-        dvalues = torch.empty(
-            (ctx.num_rows, ctx.D),
-            device=values_a.device if values_a.numel() > 0 else values_b.device,
-            dtype=values_b.dtype,
-        )
-        if getattr(ctx, "use_lb", False):
-            # The LB kernel writes every row of dvalues; with skip_left it stores
-            # zeros over the left region without reading values_a.
+        if ctx.use_lb:
+            dx = torch.empty_like(values, memory_format=torch.contiguous_format)
             triton_split_2D_jagged_jagged_lb_bwd(
-                d_values_a=values_a,
-                d_values_b=values_b,
+                d_values_a=d_values[0],
+                d_values_b=d_values[1],
                 offsets_a=offsets_a,
                 offsets_b=offsets_b,
-                d_values=dvalues,
-                skip_left=skip_left,
-            )
-            return dvalues, None, None, None, None, None, None, None, None, None
-        if skip_left and not _should_use_multirow() and values_a.numel() == 0:
-            # The fallback concat really loads the left region; give it real zeros.
-            concat_values_a = torch.zeros(
-                (ctx.num_rows - values_b.numel() // ctx.D, ctx.D),
-                device=values_b.device,
-                dtype=values_b.dtype,
+                d_values=dx,
+                skip_left=ctx.skip_left,
             )
         else:
-            concat_values_a = values_a
-
-        if is_dense_a:
-            stride_dense_batch = (
-                concat_values_a.stride(0) if concat_values_a.numel() > 0 else 0
-            )
-        elif is_dense_b:
-            stride_dense_batch = values_b.stride(0)
-        else:
-            stride_dense_batch = 0
-        _triton_concat_2D_jagged_internal(
-            values_a=concat_values_a,
-            values_b=values_b,
-            values_out=dvalues,
-            max_seq_len=ctx.max_seq_len,
-            B=ctx.B,
-            offsets_a=offsets_a,
-            offsets_b=offsets_b,
-            D=ctx.D,
-            dense_size=ctx.dense_size,
-            stride_dense_batch=stride_dense_batch,
-            n_prefix=ctx.n_prefix_to_right,
-            is_dense_a=is_dense_a,
-            is_dense_b=is_dense_b,
-            is_replace=False,
-            BLOCK_D=BLOCK_D,
-            skip_left=skip_left and _should_use_multirow(),
-        )
-
-        return dvalues, None, None, None, None, None, None, None, None, None
+            dx = _split_backward(ctx, values, offsets_a, offsets_b, *d_values)
+        return dx, None, None, None, None, None, None, None, None, None
 
 
 @torch.jit.unused
@@ -2937,6 +2888,11 @@ def split_2D_jagged_jagged_w_prefix_multirow(
 
 _split_multi_vjp = vtc.autodiff(
     split_2D_jagged_multirow.fn, fast_math=True, zeroed_grad_args=("JaggedIn",)
+)
+
+
+_split_prefix_multi_vjp = vtc.autodiff(
+    split_2D_jagged_jagged_w_prefix_multirow.fn, fast_math=True, zeroed_grad_args=("JaggedIn",)
 )
 
 

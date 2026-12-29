@@ -91,7 +91,7 @@ class AddmmTest(unittest.TestCase):
         for m, n, k, vector, dtype in [
             (131, 144, 80, True, torch.float32),
             (131, 144, 80, False, torch.float16),
-            (1037, 320, 64, True, torch.float16),
+            (1541, 320, 64, True, torch.float16),
         ]:
             x, w, bias = [
                 torch.randn(shape, dtype=dtype, device="cuda")

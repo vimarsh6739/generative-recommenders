@@ -37,7 +37,7 @@ from generative_recommenders.common import (
     triton_autotune,
 )
 from generative_recommenders.ops.triton.triton_jagged_lb import (
-    triton_concat_2D_jagged_jagged_lb_bwd,
+    triton_concat_lb_vjp,
     triton_concat_2D_jagged_jagged_lb_fwd,
     triton_split_2D_jagged_jagged_lb_bwd,
     triton_split_2D_jagged_jagged_lb_fwd,
@@ -1898,6 +1898,9 @@ def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
     da, db = torch.zeros_like(a), torch.zeros_like(b)
     if dy.numel() == 0:
         return da, db
+    if ctx.use_lb:
+        triton_concat_lb_vjp(a, b, offsets_a, offsets_b, dy, da, db, ctx.is_replace)
+        return da, db
     width = dy.size(1)
     batches = (offsets_b if ctx.is_dense_a else offsets_a).size(0) - 1
     grid = (ctx.max_seq_len, batches)
@@ -2024,8 +2027,6 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
             )
             ctx.config = forward.best_config
         ctx.max_seq_len = max_seq_len
-        ctx.seq_len_a = seq_len_a
-        ctx.seq_len_b = seq_len_b
         ctx.is_dense_a = is_dense_a
         ctx.is_dense_b = is_dense_b
         ctx.dense_size = dense_size
@@ -2039,21 +2040,8 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
         ctx, d_out: torch.Tensor
     ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None]:
         offsets_a, offsets_b, a, b = ctx.saved_tensors
-        if not ctx.use_lb:
-            da, db = _concat_backward(ctx, a, b, offsets_a, offsets_b, d_out)
-            return None, da, db, None, None, None, None
-
-        values_a = torch.empty_like(a, memory_format=torch.contiguous_format)
-        values_b = torch.empty_like(b, memory_format=torch.contiguous_format)
-        triton_concat_2D_jagged_jagged_lb_bwd(
-            d_out=d_out,
-            offsets_a=offsets_a,
-            offsets_b=offsets_b,
-            d_values_a=values_a,
-            d_values_b=values_b,
-            is_replace=ctx.is_replace,
-        )
-        return None, values_a, values_b, None, None, None, None
+        da, db = _concat_backward(ctx, a, b, offsets_a, offsets_b, d_out)
+        return None, da, db, None, None, None, None
 
 
 class _HelionConcat2DJaggedFunction(torch.autograd.Function):

@@ -31,6 +31,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 
 _NUM_WARPS = 2
 
@@ -417,6 +418,28 @@ def triton_concat_2D_jagged_jagged_lb_fwd(
     if num_batch == 0:
         values_out.zero_()
         return
+    _launch_concat(
+        values_a, values_b, offsets_a, offsets_b, values_out, skip_left, is_replace
+    )
+
+
+_concat_lb_vjp = vtc.autodiff(
+    _concat_2D_jagged_jagged_lb_fwd,
+    fast_math=True,
+    zeroed_grad_args=("ValuesA", "ValuesB"),
+)
+
+
+def triton_concat_lb_vjp(a, b, oa, ob, dy, da, db, is_replace):
+    if dy.numel() and oa.numel() > 1:
+        _launch_concat(a, b, oa, ob, dy, False, is_replace, (da, db))
+
+
+def _launch_concat(
+    values_a, values_b, offsets_a, offsets_b, values_out, skip_left, is_replace, grads=None
+):
+    n, d = values_out.shape
+    num_batch = offsets_a.size(0) - 1
     block_d = 1 << (d - 1).bit_length()
     if block_d <= 64 and not torch.compiler.is_compiling():
         cand_n = min(512, 8192 // block_d)
@@ -431,12 +454,20 @@ def triton_concat_2D_jagged_jagged_lb_fwd(
     # Largest power-of-two factor (<= 16) dividing both row strides so
     # tl.multiple_of is valid for any input stride.
     align_mask = int(stride_ar) | int(stride_br) | 16
-    _concat_2D_jagged_jagged_lb_fwd[((n + block_n - 1) // block_n,)](
-        values_a,
-        values_b,
-        offsets_a,
-        offsets_b,
-        values_out,
+    if grads is None:
+        kernel = _concat_2D_jagged_jagged_lb_fwd
+        args = values_a, values_b, offsets_a, offsets_b, values_out
+    else:
+        kernel = _concat_lb_vjp
+        args = (
+            vtc.Duplicated(values_a, grads[0]),
+            vtc.Duplicated(values_b, grads[1]),
+            vtc.Const(offsets_a),
+            vtc.Const(offsets_b),
+            vtc.DuplicatedNoNeed.from_seed(values_out),
+        )
+    kernel[((n + block_n - 1) // block_n,)](
+        *args,
         n,
         num_batch,
         offsets_a.stride(0),

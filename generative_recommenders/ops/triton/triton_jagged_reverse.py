@@ -35,6 +35,7 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 
 # Fixed launch parameters tuned on B200 (~6.7 TB/s, 31-32 regs, 0 spills):
 # keep ~16 KB per program by using BLOCK_N=64 for D<=128 and BLOCK_N=32 above.
@@ -237,6 +238,13 @@ def _triton_jagged_reverse_op(
     if num_batch <= 0:
         out.zero_()
         return out
+    _launch(values, offsets, out)
+    return out
+
+
+def _launch(values, offsets, out, dx=None):
+    n, d = values.shape
+    num_batch = offsets.size(0) - 1
     if d <= 128 and n >= num_batch * 256:
         block_n = 64
     elif n >= num_batch * 128:
@@ -248,10 +256,18 @@ def _triton_jagged_reverse_op(
     max_elem = max(values.element_size(), out.element_size())
     row_align = _row_align(values.stride(0), d, max_elem) if contig_cols else 1
     grid = (triton.cdiv(n, block_n),)
-    torch.library.wrap_triton(_jagged_reverse_kernel)[grid](
-        values,
-        offsets,
-        out,
+    if dx is None:
+        kernel = torch.library.wrap_triton(_jagged_reverse_kernel)
+        args = values, offsets, out
+    else:
+        kernel = _reverse_vjp
+        args = (
+            vtc.Duplicated(values, dx),
+            vtc.Const(offsets),
+            vtc.DuplicatedNoNeed.from_seed(out),
+        )
+    kernel[grid](
+        *args,
         n,
         num_batch,
         offsets.stride(0),
@@ -266,7 +282,31 @@ def _triton_jagged_reverse_op(
         CONTIG_COLS=contig_cols,
         num_warps=_NUM_WARPS,
     )
-    return out
+
+
+_reverse_vjp = vtc.autodiff(
+    _jagged_reverse_kernel, fast_math=True, zeroed_grad_args=("Values",)
+)
+
+
+@torch.library.custom_op(
+    "generative_recommenders::jagged_reverse_vjp", mutates_args=()
+)
+def _reverse_backward(
+    values: torch.Tensor, offsets: torch.Tensor, dy: torch.Tensor
+) -> torch.Tensor:
+    # The primal and its shadow share strides. Normalize strided views
+    # before replay so even expanded inputs have distinct gradient rows.
+    values = values.contiguous()
+    dx = torch.zeros_like(values)
+    if values.numel() and offsets.numel() > 1:
+        _launch(values, offsets, dy, dx)
+    return dx
+
+
+@_reverse_backward.register_fake
+def _fake_reverse_backward(values, offsets, dy):
+    return torch.empty_like(values, memory_format=torch.contiguous_format)
 
 
 def _setup_context(
@@ -277,21 +317,15 @@ def _setup_context(
     values, offsets, _ = inputs
     assert isinstance(values, torch.Tensor)
     assert isinstance(offsets, torch.Tensor)
-    ctx.save_for_backward(offsets)
-    # pyrefly: ignore[missing-attribute]
-    ctx.in_dtype = values.dtype
+    ctx.save_for_backward(values, offsets)
 
 
 def _backward(
     ctx: torch.autograd.function.FunctionCtx,
     grad_out: torch.Tensor,
 ) -> Tuple[torch.Tensor, None, None]:
-    (offsets,) = ctx.saved_tensors
-    # pyrefly: ignore[missing-attribute]
-    in_dtype: torch.dtype = ctx.in_dtype
-    # Reversing each segment is an involution: backward is the same gather.
-    grad_in = _triton_jagged_reverse_op(grad_out, offsets, out_dtype=in_dtype)
-    return grad_in, None, None
+    values, offsets = ctx.saved_tensors
+    return _reverse_backward(values, offsets, grad_out), None, None
 
 
 _triton_jagged_reverse_op.register_autograd(_backward, setup_context=_setup_context)

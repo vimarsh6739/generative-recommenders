@@ -1902,7 +1902,7 @@ def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
     batches = (offsets_b if ctx.is_dense_a else offsets_a).size(0) - 1
     grid = (ctx.max_seq_len, batches)
     if ctx.n_prefix_from_right:
-        kernel = _concat_prefix_vjp
+        kernel = _concat_prefix_multi_vjp if ctx.multirow else _concat_prefix_vjp
         options = dict(n_prefix_from_B=ctx.n_prefix_from_right)
     else:
         kernel = _concat_multi_vjp if ctx.multirow else _concat_vjp
@@ -2016,8 +2016,13 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
         ctx.use_lb = use_lb
         ctx.save_for_backward(offsets_a, offsets_b, values_a, values_b)
         ctx.multirow = _should_use_multirow()
-        if ctx.multirow and not n_prefix_from_right and not use_lb:
-            ctx.config = concat_2D_jagged_multirow.best_config
+        if ctx.multirow and not use_lb:
+            forward = (
+                concat_2D_jagged_jagged_w_prefix_multirow
+                if n_prefix_from_right
+                else concat_2D_jagged_multirow
+            )
+            ctx.config = forward.best_config
         ctx.max_seq_len = max_seq_len
         ctx.seq_len_a = seq_len_a
         ctx.seq_len_b = seq_len_b
@@ -2034,59 +2039,20 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
         ctx, d_out: torch.Tensor
     ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None]:
         offsets_a, offsets_b, a, b = ctx.saved_tensors
-        if not ctx.use_lb and not (ctx.multirow and ctx.n_prefix_from_right):
+        if not ctx.use_lb:
             da, db = _concat_backward(ctx, a, b, offsets_a, offsets_b, d_out)
             return None, da, db, None, None, None, None
-        is_dense_a, is_dense_b, is_replace = (
-            ctx.is_dense_a,
-            ctx.is_dense_b,
-            ctx.is_replace,
-        )
-        dense_size = ctx.dense_size
-        if is_dense_a:
-            B = offsets_b.shape[0] - 1
-        else:
-            B = offsets_a.shape[0] - 1
-        _, D = d_out.shape
-        BLOCK_D = triton.next_power_of_2(D)
-        # The LB backward writes every row of both gradients, so it skips the
-        # zero fill of values_a.
-        alloc_a = torch.empty if ctx.use_lb else torch.zeros
-        values_a = alloc_a((ctx.seq_len_a, D), device=d_out.device, dtype=d_out.dtype)
-        values_b = torch.empty(
-            (ctx.seq_len_b, D), device=d_out.device, dtype=d_out.dtype
-        )
-        if ctx.use_lb:
-            triton_concat_2D_jagged_jagged_lb_bwd(
-                d_out=d_out,
-                offsets_a=offsets_a,
-                offsets_b=offsets_b,
-                d_values_a=values_a,
-                d_values_b=values_b,
-                is_replace=is_replace,
-            )
-        else:
-            _triton_split_2D_jagged_internal(
-                jagged_in=d_out,
-                max_seq_len=ctx.max_seq_len,
-                B=B,
-                offsets_a=offsets_a,
-                offsets_b=offsets_b,
-                out_a=values_a,
-                out_b=values_b,
-                D=D,
-                dense_size=dense_size,
-                n_prefix=ctx.n_prefix_from_right,
-                is_dense_a=is_dense_a,
-                is_dense_b=is_dense_b,
-                is_replace=is_replace,
-                BLOCK_D=BLOCK_D,
-            )
 
-        if is_dense_a:
-            values_a = values_a.reshape((B, dense_size, D))
-        elif is_dense_b:
-            values_b = values_b.reshape((B, dense_size, D))
+        values_a = torch.empty_like(a, memory_format=torch.contiguous_format)
+        values_b = torch.empty_like(b, memory_format=torch.contiguous_format)
+        triton_concat_2D_jagged_jagged_lb_bwd(
+            d_out=d_out,
+            offsets_a=offsets_a,
+            offsets_b=offsets_b,
+            d_values_a=values_a,
+            d_values_b=values_b,
+            is_replace=ctx.is_replace,
+        )
         return None, values_a, values_b, None, None, None, None
 
 
@@ -2733,6 +2699,13 @@ def concat_2D_jagged_jagged_w_prefix_multirow(
         IS_REPLACE=False,
         SKIP_LEFT=SKIP_LEFT,
     )
+
+
+_concat_prefix_multi_vjp = vtc.autodiff(
+    concat_2D_jagged_jagged_w_prefix_multirow.fn,
+    fast_math=True,
+    zeroed_grad_args=("ValuesA", "ValuesB"),
+)
 
 
 @triton.jit

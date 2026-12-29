@@ -223,3 +223,6 @@ class JaggedTest(unittest.TestCase):
 
     def test_tensor_split_multi(self):
         self.tensor_split(True)
+
+    def test_tensor_split(self):
+        self.tensor_split(False)

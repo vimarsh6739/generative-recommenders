@@ -783,9 +783,21 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
         return None, da, db, None, None, None, None, None
 
 
+_split_single_vjp = vtc.autodiff(
+    _split_2D_jagged,
+    fast_math=True,
+    zeroed_grad_args=("JaggedIn",),
+)
 _split_multi_vjp = vtc.autodiff(
     split_2D_jagged_multirow.fn, fast_math=True, zeroed_grad_args=("JaggedIn",)
 )
+
+
+def _split_output(dy):
+    # A runtime branch selects the single-row destination pointer. VTC cannot
+    # elide either store through that pointer. Use private outputs and seeds.
+    seed = dy.resolve_neg().clone(memory_format=torch.contiguous_format)
+    return vtc.Duplicated(torch.empty_like(seed), seed)
 
 
 def _split_backward(ctx, da, db):
@@ -798,17 +810,25 @@ def _split_backward(ctx, da, db):
     batches = oa.size(0) - 1 if oa is not None else _jagged_batch_size(
         db.size(0), ob, ctx.max_len_b
     )
-    config = ctx.config.all_kwargs()
-    config["SKIP_LEFT"] = ctx.skip_left
-    grid = (triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]), batches)
-    _split_multi_vjp[grid](
+    if ctx.config is None:
+        output = _split_output
+        kernel = _split_single_vjp
+        grid = (ctx.max_seq_len, batches)
+        config = {}
+    else:
+        output = _split_seed
+        kernel = _split_multi_vjp
+        config = ctx.config.all_kwargs()
+        config["SKIP_LEFT"] = ctx.skip_left
+        grid = (triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]), batches)
+    kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(oa),
         OffsetsB=vtc.Const(ob),
         MaxLenA=ctx.max_len_a,
         MaxLenB=ctx.max_len_b,
-        OutA=_split_seed(da),
-        OutB=_split_seed(db),
+        OutA=output(da),
+        OutB=output(db),
         D=width,
         stride_id=width,
         stride_ad=width,
@@ -879,22 +899,8 @@ class _Split2DJaggedFunction(torch.autograd.Function):
     def backward(
         ctx, *d_values
     ) -> Tuple[None, torch.Tensor, None, None, None, None, None, None, None]:
-        if ctx.config is not None:
-            dx = _split_backward(ctx, *d_values)
-            return None, dx, None, None, None, None, None, None, None
-        offsets_a, offsets_b, _ = ctx.saved_tensors
-        d_values_a, d_values_b = d_values
-        d_jagged_in = triton_concat_2D_jagged_fwd(
-            d_values_a,
-            d_values_b,
-            offsets_a,
-            offsets_b,
-            ctx.max_seq_len,
-            ctx.max_len_a,
-            ctx.max_len_b,
-            ctx.n_prefix_to_B,
-        )
-        return None, d_jagged_in, None, None, None, None, None, None, None
+        dx = _split_backward(ctx, *d_values)
+        return None, dx, None, None, None, None, None, None, None
 
 
 @torch.jit.unused

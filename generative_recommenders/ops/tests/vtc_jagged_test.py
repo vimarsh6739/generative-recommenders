@@ -78,3 +78,12 @@ class JaggedTest(unittest.TestCase):
 
     def test_concat_lb(self):
         self.concat(lb=True)
+
+    def test_helion_concat(self):
+        for multi in (False, True):
+            ops.set_split_concat_2d_jagged_multirow_kernel(multi)
+            a = torch.randn(12, 13, device="cuda", requires_grad=True)
+            b = torch.randn(4, 13, device="cuda", requires_grad=True)
+            y = ops.helion_concat_2D_jagged(10, a, b, offsets([8, 4]), offsets([2, 2]))
+            expected = torch.cat((a[:8], b[:2], a[8:], b[2:]))
+            check_vjp((y,), (expected,), (a, b))

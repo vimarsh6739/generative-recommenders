@@ -2084,31 +2084,20 @@ class _HelionConcat2DJaggedFunction(torch.autograd.Function):
             is_replace=False,
             BLOCK_D=BLOCK_D,
         )
-        ctx.save_for_backward(offsets_a, offsets_b)
+        ctx.save_for_backward(offsets_a, offsets_b, values_a, values_b)
         ctx.max_seq_len = max_seq_len
-        ctx.seq_len_a = seq_len_a
-        ctx.seq_len_b = seq_len_b
+        ctx.use_lb = ctx.is_dense_a = ctx.is_dense_b = ctx.is_replace = False
+        ctx.n_prefix_from_right = ctx.dense_size = 0
+        ctx.multirow = _should_use_multirow()
+        if ctx.multirow:
+            ctx.config = concat_2D_jagged_multirow.best_config
         return values_out
 
     @staticmethod
-    # pyre-ignore[14]
-    def backward(
-        ctx, d_out: torch.Tensor
-    ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None]:
-        offsets_a, offsets_b = ctx.saved_tensors
-        d_out = switch_to_contiguous_if_needed(d_out)
-        values_a, values_b = _helion_split_2D_jagged_impl(
-            values=d_out,
-            max_seq_len=ctx.max_seq_len,
-            offsets_a=offsets_a,
-            offsets_b=offsets_b,
-            dense_size=0,
-            total_len_a=ctx.seq_len_a,
-            total_len_b=ctx.seq_len_b,
-            skip_left=False,
-        )
-
-        return None, values_a, values_b, None, None, None, None
+    def backward(ctx, d_out: torch.Tensor):
+        offsets_a, offsets_b, a, b = ctx.saved_tensors
+        da, db = _concat_backward(ctx, a, b, offsets_a, offsets_b, d_out)
+        return None, da, db, None, None
 
 
 class _Split2DJaggedFunction(torch.autograd.Function):

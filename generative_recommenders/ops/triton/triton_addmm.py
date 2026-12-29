@@ -16,6 +16,7 @@
 
 #!/usr/bin/env python3
 
+import contextvars
 import functools
 import inspect
 import logging
@@ -683,7 +684,10 @@ def _addmm_persistent_tile_body(
         EPILOGUE_SUBTILE <= 8,
         "EPILOGUE_SUBTILE > 8 is not supported",
     )
-    acc_subtiles = _split_n_2D(accumulator, EPILOGUE_SUBTILE)  # pyre-ignore[16]
+    if EPILOGUE_SUBTILE == 1:
+        acc_subtiles = (accumulator,)
+    else:
+        acc_subtiles = _split_n_2D(accumulator, EPILOGUE_SUBTILE)  # pyre-ignore[16]
     slice_size: tl.constexpr = BLOCK_N // EPILOGUE_SUBTILE
     for i in tl.static_range(EPILOGUE_SUBTILE):
         if BROADCAST_Y:
@@ -725,6 +729,7 @@ def _addmm_fwd_tma_persistent(
     TWO_CTAS: tl.constexpr,
     SEPARATE_EPILOGUE_STORE: tl.constexpr,
     ADD_IN_BIAS_DTYPE: tl.constexpr,
+    STATIC_TILES: tl.constexpr = False,
 ):
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -773,31 +778,38 @@ def _addmm_fwd_tma_persistent(
                 ADD_IN_BIAS_DTYPE=ADD_IN_BIAS_DTYPE,
             )
     else:
-        # Pure OAI Triton version.
-        for tile_id in tl.range(
-            start_pid, num_tiles, NUM_SMS, flatten=True, warp_specialize=WARP_SPECIALIZE
+        # Reverse needs a bounded number of iterations. Shift the
+        # program offset into the loop and mask the final partial wave.
+        for tile in tl.range(
+            0 if STATIC_TILES else start_pid,
+            num_tiles,
+            NUM_SMS,
+            flatten=not STATIC_TILES,
+            warp_specialize=WARP_SPECIALIZE,
         ):
-            _addmm_persistent_tile_body(
-                x_desc,
-                w_desc,
-                y_desc,
-                z_desc,
-                tile_id,
-                num_pid_in_group,
-                num_pid_m,
-                k_tiles,
-                BLOCK_M=BLOCK_M,
-                BLOCK_N=BLOCK_N,
-                BLOCK_K=BLOCK_K,
-                GROUP_M=GROUP_M,
-                ALLOW_TF32=ALLOW_TF32,
-                BROADCAST_Y=BROADCAST_Y,
-                NUM_SMS=NUM_SMS,
-                EPILOGUE_SUBTILE=EPILOGUE_SUBTILE,
-                INNER_WARP_SPECIALIZE=WARP_SPECIALIZE,
-                TWO_CTAS=TWO_CTAS,
-                ADD_IN_BIAS_DTYPE=ADD_IN_BIAS_DTYPE,
-            )
+            tile_id = tile + start_pid if STATIC_TILES else tile
+            if not STATIC_TILES or tile_id < num_tiles:
+                _addmm_persistent_tile_body(
+                    x_desc,
+                    w_desc,
+                    y_desc,
+                    z_desc,
+                    tile_id,
+                    num_pid_in_group,
+                    num_pid_m,
+                    k_tiles,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_K=BLOCK_K,
+                    GROUP_M=GROUP_M,
+                    ALLOW_TF32=ALLOW_TF32,
+                    BROADCAST_Y=BROADCAST_Y,
+                    NUM_SMS=NUM_SMS,
+                    EPILOGUE_SUBTILE=EPILOGUE_SUBTILE,
+                    INNER_WARP_SPECIALIZE=WARP_SPECIALIZE,
+                    TWO_CTAS=TWO_CTAS,
+                    ADD_IN_BIAS_DTYPE=ADD_IN_BIAS_DTYPE,
+                )
 
 
 @triton_autotune(
@@ -2024,6 +2036,109 @@ def maybe_triton_addmm_fwd_fake(
     return torch.empty((M, N), device=x.device, dtype=x.dtype)
 
 
+_persistent_primal = _addmm_fwd_tma_persistent.fn
+
+
+@triton.jit
+def _addmm_fwd_tma_persistent_static(
+    X,
+    W,
+    Y,
+    Z,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+    BROADCAST_Y: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
+):
+    # VTC binds active pointers. Build equivalent descriptors in the
+    # kernel so their base pointers participate in differentiation.
+    xd = tl.make_tensor_descriptor(X, [M, K], [K, 1], [32, 32])
+    wd = tl.make_tensor_descriptor(W, [K, N], [N, 1], [32, 64])
+    rows: tl.constexpr = 1 if BROADCAST_Y else M
+    block: tl.constexpr = 1 if BROADCAST_Y else 32
+    yd = tl.make_tensor_descriptor(Y, [rows, N], [N, 1], [block, 64])
+    zd = tl.make_tensor_descriptor(Z, [M, N], [N, 1], [32, 64])
+    _persistent_primal(
+        xd,
+        wd,
+        yd,
+        zd,
+        M,
+        N,
+        K,
+        BLOCK_M=32,
+        BLOCK_N=64,
+        BLOCK_K=32,
+        GROUP_M=8,
+        ALLOW_TF32=ALLOW_TF32,
+        BROADCAST_Y=BROADCAST_Y,
+        WARP_SPECIALIZE=False,
+        NUM_SMS=NUM_SMS,
+        EPILOGUE_SUBTILE=1,
+        DATA_PARTITION_FACTOR=1,
+        USE_META_WS=False,
+        TWO_CTAS=False,
+        SEPARATE_EPILOGUE_STORE=True,
+        ADD_IN_BIAS_DTYPE=False,
+        STATIC_TILES=True,
+    )
+
+
+_persistent_vjp = vtc.autodiff(
+    _addmm_fwd_tma_persistent_static,
+    fast_math=True,
+    zeroed_grad_args=("X", "W", "Y"),
+)
+
+
+def triton_addmm_tma_bwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor,
+    dz: torch.Tensor,
+    allow_tf32: Optional[bool] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    n = w.shape[1]
+    if m == 0 or n == 0:
+        return torch.zeros_like(x), torch.zeros_like(w), torch.zeros_like(y)
+    x32, w32, y32 = (v.float().contiguous() for v in (x, w, y))
+    dx, dw, dy = (torch.zeros_like(v) for v in (x32, w32, y32))
+    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    grid = (min(sms, triton.cdiv(m, 32) * triton.cdiv(n, 64)),)
+
+    def launch():
+        # Triton uses its allocator for descriptor workspace. Confine
+        # this binding to the launch, including under graph capture.
+        triton.set_allocator(
+            lambda size, align, stream: torch.empty(
+                size, dtype=torch.uint8, device=x.device
+            )
+        )
+        _persistent_vjp[grid](
+            vtc.Duplicated(x32, dx),
+            vtc.Duplicated(w32, dw),
+            vtc.Duplicated(y32, dy),
+            vtc.Duplicated(
+                torch.empty_like(dz, memory_format=torch.contiguous_format),
+                dz.clone(memory_format=torch.contiguous_format),
+            ),
+            m,
+            n,
+            k,
+            sms,
+            y.dim() == 1,
+            torch.backends.cuda.matmul.allow_tf32 if allow_tf32 is None else allow_tf32,
+            num_warps=4,
+            num_stages=1,
+        )
+
+    contextvars.copy_context().run(launch)
+    return dx.to(x.dtype), dw.to(w.dtype), dy.to(y.dtype)
+
+
 class _AddMmFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -2035,8 +2150,10 @@ class _AddMmFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         ctx.save_for_backward(x, w, y)
         ctx.allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+        ctx.persistent = False
         if is_sm100_plus() and TMA_AVAILABLE and _check_tma_alignment(x, w, y):
             if x.dtype == torch.float32 or not HAS_TLX:
+                ctx.persistent = True
                 return triton_addmm_fwd_tma_persistent(x, w, y, warp_specialize=True)
             else:
                 return triton_addmm_fwd_tma_ws_persistent_tlx(
@@ -2051,6 +2168,8 @@ class _AddMmFunction(torch.autograd.Function):
         ctx, dz: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x, w, y = ctx.saved_tensors
+        if ctx.persistent:
+            return triton_addmm_tma_bwd(x, w, y, dz, ctx.allow_tf32)
         return triton_addmm_bwd(x, w, dz, y.dim() == 1, y, ctx.allow_tf32)
 
 

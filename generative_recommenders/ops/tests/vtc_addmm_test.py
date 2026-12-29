@@ -82,3 +82,34 @@ class AddmmTest(unittest.TestCase):
         got = torch.autograd.grad(out, (x, w, b), dz)
         for actual, want in zip(got, target, strict=True):
             self.assertLess(float((actual - want).norm() / want.norm()), 1e-5)
+
+    def test_persistent(self):
+        if torch.cuda.get_device_capability()[0] < 9 or not generic.TMA_AVAILABLE:
+            self.skipTest("Tensor descriptors require SM90+")
+        torch.manual_seed(82)
+        # Exercise a partial row tile, a broadcast, and a second wave.
+        for m, n, k, vector, dtype in [
+            (131, 144, 80, True, torch.float32),
+            (131, 144, 80, False, torch.float16),
+            (1037, 320, 64, True, torch.float16),
+        ]:
+            x, w, bias = [
+                torch.randn(shape, dtype=dtype, device="cuda")
+                for shape in ((m, k), (k, n), (n,) if vector else (m, n))
+            ]
+            args = [v.double().requires_grad_() for v in (x, w, bias)]
+            expected = args[0] @ args[1] + args[2]
+            z = generic.triton_addmm_fwd_tma_persistent(
+                x, w, bias, warp_specialize=False
+            )
+            dz = torch.randn_like(z)
+            seed = dz.clone()
+            target = torch.autograd.grad(expected, args, dz.double())
+            actual = generic.triton_addmm_tma_bwd(x, w, bias, dz)
+            torch.testing.assert_close(dz, seed, atol=0, rtol=0)
+            for got, want in zip((z, *actual), (expected, *target), strict=True):
+                error = (got.detach().double() - want.detach()).norm()
+                self.assertLessEqual(
+                    float(error / want.detach().norm()),
+                    1e-5 if dtype == torch.float32 else 0.002,
+                )

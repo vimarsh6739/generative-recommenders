@@ -32,6 +32,7 @@ import triton
 # @manual=//triton:triton
 import triton.language as tl
 import vtc
+from generative_recommenders.ops.triton.vtc_packing import _split_seed
 
 _NUM_WARPS = 2
 
@@ -511,14 +512,6 @@ def triton_concat_2D_jagged_jagged_lb_bwd(
         d_values_b.zero_()
         return
     _launch_split(d_out, offsets_a, offsets_b, d_values_a, d_values_b, is_replace)
-
-
-def _split_seed(seed):
-    # VTC checks storage ranges for all pointer arguments. An empty side has
-    # no valid rows, but still needs a non-null address for masked stores.
-    if not seed.numel():
-        seed = seed.new_zeros(1)
-    return vtc.DuplicatedNoNeed.from_seed(seed)
 
 
 _split_lb_vjp = vtc.autodiff(

@@ -1,9 +1,11 @@
 """Exercise each jagged packing launch through its public autograd function."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 from generative_recommenders.ops.triton import triton_jagged as ops
+from generative_recommenders.ops.triton import triton_jagged_tensors as tensor
 
 
 def check_vjp(outputs, expected, inputs):
@@ -156,3 +158,30 @@ class JaggedTest(unittest.TestCase):
 
     def test_helion_split(self):
         self.split(helion=True)
+
+    def tensor_concat(self, multi):
+        for dense, prefix in ((True, 0), (False, 2)):
+            lengths = [8, 8, 8] if dense else [8, 0, 11]
+            right = [4, 3, 17]
+            a = torch.randn(sum(lengths), 35, device="cuda", requires_grad=True)
+            b = torch.randn(sum(right), 35, device="cuda", requires_grad=True)
+            oa, ma = (None, 8) if dense else (offsets(lengths), None)
+            ob = offsets(right)
+            parts = []
+            for x, y in zip(a.split(lengths), b.split(right), strict=True):
+                parts.extend((y[:prefix], x, y[prefix:]))
+            expected = torch.cat(parts)
+            # Exercise the public dispatch on any GPU as well as the direct API.
+            with patch.object(tensor, "is_sm100_plus", return_value=multi):
+                actual = tensor.triton_concat_2D_jagged(
+                    28, a, b, ma, None, oa, ob, prefix
+                )
+                check_vjp((actual,), (expected,), (a, b))
+            if multi and not prefix:
+                actual = tensor.triton_concat_2D_jagged_multirow(
+                    28, a, b, oa, ob, ma, None
+                )
+                check_vjp((actual,), (expected,), (a, b))
+
+    def test_tensor_concat_multi(self):
+        self.tensor_concat(True)

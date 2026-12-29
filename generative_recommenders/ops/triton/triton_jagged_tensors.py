@@ -26,10 +26,12 @@ import triton
 
 # @manual=//triton:triton
 import triton.language as tl
+import vtc
 from generative_recommenders.common import (
     switch_to_contiguous_if_needed,
     triton_autotune,
 )
+from generative_recommenders.ops.triton.vtc_packing import _concat_input
 from generative_recommenders.ops.utils import is_sm100_plus, maybe_register_custom_op
 
 
@@ -689,6 +691,44 @@ def _split_2D_jagged(
     tl.store(out_ptrs, v, mask=offs_d < D)
 
 
+_concat_multi_vjp = vtc.autodiff(
+    concat_2D_jagged_multirow.fn,
+    fast_math=True,
+    zeroed_grad_args=("ValuesA", "ValuesB"),
+)
+
+
+def _concat_backward(ctx, dy):
+    oa, ob, a, b = ctx.saved_tensors
+    if not dy.numel():
+        return torch.zeros_like(a), torch.zeros_like(b)
+    a, da, result_a = _concat_input(a)
+    b, db, result_b = _concat_input(b)
+    width = dy.size(1)
+    batches = _jagged_batch_size(result_b.size(0), ob, ctx.max_len_b)
+    config = ctx.config.all_kwargs()
+    grid = (triton.cdiv(ctx.max_seq_len, config["BLOCK_N"]), batches)
+    _concat_multi_vjp[grid](
+        ValuesA=vtc.Duplicated(a, da),
+        ValuesB=vtc.Duplicated(b, db),
+        OffsetsA=vtc.Const(oa),
+        OffsetsB=vtc.Const(ob),
+        MaxLenA=ctx.max_len_a,
+        MaxLenB=ctx.max_len_b,
+        Out=vtc.DuplicatedNoNeed.from_seed(dy),
+        D=width,
+        stride_ad=width,
+        stride_bd=width,
+        stride_od=width,
+        n_prefix_from_B=ctx.n_prefix_from_B,
+        IS_DENSE_A=oa is None,
+        IS_DENSE_B=ob is None,
+        BLOCK_D=triton.next_power_of_2(width),
+        **config,
+    )
+    return result_a, result_b
+
+
 class _Concat2DJaggedFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -715,7 +755,8 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
             max_len_b,
             n_prefix_from_B,
         )
-        ctx.save_for_backward(offsets_a, offsets_b)
+        ctx.save_for_backward(offsets_a, offsets_b, values_a, values_b)
+        ctx.config = concat_2D_jagged_multirow.best_config if is_sm100_plus() else None
         ctx.max_seq_len = max_seq_len
         ctx.total_len_a = values_a.shape[0]
         ctx.total_len_b = values_b.shape[0]
@@ -729,7 +770,10 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
     def backward(
         ctx, d_out: torch.Tensor
     ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None, None]:
-        offsets_a, offsets_b = ctx.saved_tensors
+        if ctx.config is not None:
+            da, db = _concat_backward(ctx, d_out)
+            return None, da, db, None, None, None, None, None
+        offsets_a, offsets_b, _, _ = ctx.saved_tensors
         d_values_a, d_values_b = triton_split_2D_jagged_fwd(
             d_out,
             offsets_a,
@@ -923,54 +967,18 @@ class _Concat2DJaggedMultirowFunction(torch.autograd.Function):
             IS_DENSE_B=is_dense_right,
             BLOCK_D=BLOCK_D,
         )
-        ctx.save_for_backward(offsets_left, offsets_right)
+        ctx.save_for_backward(offsets_left, offsets_right, values_left, values_right)
+        ctx.config = concat_2D_jagged_multirow.best_config
         ctx.max_seq_len = max_seq_len
-        ctx.total_len_left = total_len_left
-        ctx.total_len_right = total_len_right
-        ctx.is_dense_left = is_dense_left
-        ctx.is_dense_right = is_dense_right
-        ctx.max_len_left = max_len_left
-        ctx.max_len_right = max_len_right
-        ctx.B = B
-        ctx.n_prefix_from_right = n_prefix_from_right
+        ctx.max_len_a = max_len_left
+        ctx.max_len_b = max_len_right
+        ctx.n_prefix_from_B = n_prefix_from_right
         return values_out
 
     @staticmethod
-    # pyre-ignore[14]
-    def backward(
-        ctx, d_out: torch.Tensor
-    ) -> Tuple[None, torch.Tensor, torch.Tensor, None, None, None, None, None]:
-        offsets_left, offsets_right = ctx.saved_tensors
-        _, D = d_out.shape
-        BLOCK_D = triton.next_power_of_2(D)
-        d_values_left = torch.zeros(
-            (ctx.total_len_left, D), device=d_out.device, dtype=d_out.dtype
-        )
-        d_values_right = torch.empty(
-            (ctx.total_len_right, D), device=d_out.device, dtype=d_out.dtype
-        )
-
-        def grid(meta):
-            return (triton.cdiv(ctx.max_seq_len, meta["BLOCK_N"]), ctx.B)
-
-        split_2D_jagged_multirow[grid](
-            JaggedIn=d_out,
-            OffsetsA=offsets_left,
-            OffsetsB=offsets_right,
-            MaxLenA=ctx.max_len_left,
-            MaxLenB=ctx.max_len_right,
-            OutA=d_values_left,
-            OutB=d_values_right,
-            D=D,
-            stride_id=d_out.stride(-2),
-            stride_ad=d_values_left.stride(-2),
-            stride_bd=d_values_right.stride(-2),
-            n_prefix_to_B=ctx.n_prefix_from_right,
-            IS_DENSE_A=ctx.is_dense_left,
-            IS_DENSE_B=ctx.is_dense_right,
-            BLOCK_D=BLOCK_D,
-        )
-        return None, d_values_left, d_values_right, None, None, None, None, None
+    def backward(ctx, d_out):
+        da, db = _concat_backward(ctx, d_out)
+        return None, da, db, None, None, None, None, None
 
 
 class _Split2DJaggedMultirowFunction(torch.autograd.Function):

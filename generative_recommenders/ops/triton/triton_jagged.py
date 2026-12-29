@@ -39,10 +39,10 @@ from generative_recommenders.common import (
 from generative_recommenders.ops.triton.triton_jagged_lb import (
     triton_concat_lb_vjp,
     triton_concat_2D_jagged_jagged_lb_fwd,
-    _split_seed,
     triton_split_lb_vjp,
     triton_split_2D_jagged_jagged_lb_fwd,
 )
+from generative_recommenders.ops.triton.vtc_packing import _concat_input, _split_seed
 from generative_recommenders.ops.utils import is_sm90, is_sm90_plus
 from torch._inductor.runtime import triton_helpers
 
@@ -1889,18 +1889,6 @@ _concat_prefix_vjp = vtc.autodiff(
     fast_math=True,
     zeroed_grad_args=("ValuesA", "ValuesB"),
 )
-
-
-def _concat_input(x):
-    # Give even an entirely empty side valid storage for VTC's disjointness
-    # checks. No row selects that side. Return the original gradient shape.
-    if not x.numel():
-        dummy = x.new_empty((1, x.size(-1)))
-        grad = torch.zeros_like(dummy)
-        return dummy, grad, grad[:0].view_as(x)
-    x = x.contiguous()
-    grad = torch.zeros_like(x)
-    return x, grad, grad
 
 
 def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):

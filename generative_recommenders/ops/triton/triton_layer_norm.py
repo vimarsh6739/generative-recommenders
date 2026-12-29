@@ -40,15 +40,18 @@ from generative_recommenders.ops.utils import (
 
 try:
     # @manual=//triton:triton
-    from triton.language.extra.libdevice import fast_dividef
+    from triton.language.extra.libdevice import fast_dividef, rsqrt as libdevice_rsqrt
 except ImportError:
     try:
         # @manual=//triton:triton
-        from triton.language.extra.cuda.libdevice import fast_dividef
+        from triton.language.extra.cuda.libdevice import (
+            fast_dividef,
+            rsqrt as libdevice_rsqrt,
+        )
     except ImportError:
         # pyre-ignore: Undefined import [21]
         # @manual=//triton:triton
-        from triton.language.math import fast_dividef
+        from triton.language.math import fast_dividef, rsqrt as libdevice_rsqrt
 
 
 def _get_layer_norm_fwd_configs() -> List[triton.Config]:
@@ -288,7 +291,7 @@ def _weighted_layer_norm_fwd(
     if COMPUTE_MEAN_AND_RSTD:
         _var = x_mean * x_mean
         var = tl.sum(_var, axis=1) / D
-        rstd = tl.rsqrt(var + eps)
+        rstd = libdevice_rsqrt(var + eps)
         if TRAINING:
             tl.store(Rstd + rows, rstd, row_mask)
     else:

@@ -213,7 +213,14 @@ class PositionEmbeddingsTest(unittest.TestCase):
             kernel=real_kernel,
         )
 
-        torch.testing.assert_close(ref_out, real_out)
+        # The 130 x 32768 x 512 BF16 case holds both outputs and the first
+        # backward's results. Bound torch.isclose's temporary storage while
+        # comparing every element with the same dtype-dependent tolerances.
+        self.assertEqual(ref_out.shape, real_out.shape)
+        for expected, actual in zip(
+            ref_out.split(32768), real_out.split(32768), strict=True
+        ):
+            torch.testing.assert_close(expected, actual)
         if test_backward:
             real_out.backward(dout)
             # pyrefly: ignore [missing-attribute]

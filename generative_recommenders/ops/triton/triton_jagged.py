@@ -2122,6 +2122,11 @@ def _split_seed(seed):
     return vtc.DuplicatedNoNeed.from_seed(seed)
 
 
+_split_prefix_vjp = vtc.autodiff(
+    split_2D_jagged_jagged_w_prefix, fast_math=True, zeroed_grad_args=("JaggedIn",)
+)
+
+
 def _split_backward(ctx, values, oa, ob, da, db):
     # Offsets refer to flattened rows, including when a dense side is 3D.
     values = values.contiguous()
@@ -2132,13 +2137,17 @@ def _split_backward(ctx, values, oa, ob, da, db):
         # The single-row primal computes the discarded output in full.
         da = db.new_zeros((values.size(0) - db.numel() // ctx.D, ctx.D))
     grid = (ctx.max_seq_len, ctx.B)
-    kernel = _split_vjp
-    options = dict(
-        DenseSize=ctx.dense_size,
-        IS_DENSE_A=ctx.is_dense_a,
-        IS_DENSE_B=ctx.is_dense_b,
-        IS_REPLACE=False,
-    )
+    if ctx.n_prefix_to_right:
+        kernel = _split_prefix_vjp
+        options = dict(n_prefix_to_B=ctx.n_prefix_to_right)
+    else:
+        kernel = _split_vjp
+        options = dict(
+            DenseSize=ctx.dense_size,
+            IS_DENSE_A=ctx.is_dense_a,
+            IS_DENSE_B=ctx.is_dense_b,
+            IS_REPLACE=False,
+        )
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
@@ -2305,7 +2314,7 @@ class _Split2DJaggedFunction(torch.autograd.Function):
         ctx, *d_values
     ) -> Tuple[torch.Tensor, None, None, None, None, None, None, None, None, None]:
         offsets_a, offsets_b, values = ctx.saved_tensors
-        if not ctx.use_lb and not ctx.multirow and not ctx.n_prefix_to_right:
+        if not ctx.use_lb and not ctx.multirow:
             dx = _split_backward(ctx, values, offsets_a, offsets_b, *d_values)
             return dx, None, None, None, None, None, None, None, None, None
         is_dense_a, is_dense_b = ctx.is_dense_a, ctx.is_dense_b

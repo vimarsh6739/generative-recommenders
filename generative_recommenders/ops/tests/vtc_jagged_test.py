@@ -141,3 +141,6 @@ class JaggedTest(unittest.TestCase):
                     5, a, b, offsets([na]), offsets([nb])
                 )
                 check_vjp((y,), (torch.cat((a, b)),), (a, b))
+
+    def test_split_prefix(self):
+        self.split(prefix=2)

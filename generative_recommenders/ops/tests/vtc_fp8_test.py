@@ -72,3 +72,123 @@ class FP8DerivativeTest(unittest.TestCase):
                 )
                 self.assertIsNone(omitted)
                 check_storage(q, s, expected)
+
+    def test_hstu_training(self):
+        torch.manual_seed(923)
+        for d, concat_u, concat_x in (
+            (93, True, True),
+            (64, True, False),
+            (79, False, True),
+            (64, False, False),
+        ):
+            n = 51
+            inputs = tuple(
+                torch.randn(*s, device="cuda") for s in ((n, d), (n, d), (d,), (d,))
+            )
+            options = dict(
+                eps=1e-6,
+                dropout_ratio=0.375,
+                training=True,
+                seed=2**41 + 11,
+                silu_u=True,
+                concat_u=concat_u,
+                concat_x=concat_x,
+                mul_u_activation_type="sigmoid",
+            )
+            y, q, s, *_ = fp8.triton_hstu_output_fp8_quantize_fwd(
+                *inputs, save_y=True, **options
+            )
+            leaves = [t.double().requires_grad_() for t in inputs]
+            x, u, w, b = leaves
+            parts = [torch.nn.functional.layer_norm(x, (d,), w, b, 1e-6) * u.sigmoid()]
+            if concat_x:
+                parts.insert(0, x)
+            if concat_u:
+                parts.insert(0, torch.nn.functional.silu(u))
+            value = torch.cat(parts, 1) * (y != 0) / 0.625
+            compare(y, value)
+            check_storage(q, s, value)
+            dy = torch.randn(n, y.shape[1] * 2, device="cuda")[:, ::2]
+            expected = torch.autograd.grad(value, leaves, dy.double())
+            seen = (*inputs, y, q, s, dy)
+            snapshots = [t.clone() for t in seen]
+            for compute in (True, False):
+                stored, encoded, scale, _, _, block, warps, _ = (
+                    fp8.triton_hstu_output_fp8_quantize_fwd(
+                        *inputs, save_y=not compute, **options
+                    )
+                )
+                self.assertEqual(stored is None, compute)
+                check_storage(encoded, scale, value)
+                *grads, replayed = fp8.triton_hstu_output_fp8_quantize_bwd(
+                    dy, *inputs, block, warps, compute_y=compute, **options
+                )
+                if compute:
+                    compare(replayed, value)
+                else:
+                    self.assertIsNone(replayed)
+                for actual, ref in zip(grads, expected, strict=True):
+                    compare(actual, ref)
+            for a, b in zip(seen, snapshots, strict=True):
+                torch.testing.assert_close(a.float(), b.float(), rtol=0, atol=0)
+
+    def test_projection_recomputes_y(self):
+        from generative_recommenders.ops.triton.triton_hstu_linear import (
+            triton_hstu_compute_output,
+        )
+
+        torch.manual_seed(3)
+        n, d, cols = 37, 64, 48
+
+        def rand(*shape):
+            return torch.randn(
+                *shape, dtype=torch.bfloat16, device="cuda", requires_grad=True
+            )
+
+        values = (
+            rand(n, d),
+            rand(n, d),
+            rand(n, cols),
+            rand(d),
+            rand(d),
+            rand(3 * d, cols),
+        )
+        attn, u, residual, w, b, weight = values
+        options = dict(
+            eps=1e-6,
+            dropout_ratio=0.375,
+            training=True,
+            silu_u=False,
+            concat_u=True,
+            concat_x=True,
+            mul_u_activation_type="silu",
+            seed=42,
+        )
+        y, q, s, *_ = fp8.triton_hstu_output_fp8_quantize_fwd(
+            attn, u, w, b, save_y=True, **options
+        )
+        packed, scales = fp8.triton_quantize_fp8_per_row(weight.T.contiguous())
+        quantized = (
+            residual.double()
+            + (q.double() * s[:, None]) @ (packed.double() * scales[:, None]).T
+        )
+        oracle = [a.detach().double().requires_grad_() for a in values]
+        a, g, x, p, c, mat = oracle
+        z = torch.nn.functional.layer_norm(a, (d,), p, c, 1e-6)
+        full = torch.cat((g, a, z * torch.nn.functional.silu(g)), 1) * (y != 0) / 0.625
+        seed = torch.randn_like(residual)
+        ref = torch.autograd.grad(x + full @ mat, oracle, seed.double())
+        for recompute in (True, False):
+            result = triton_hstu_compute_output(
+                *values,
+                **options,
+                fp8_in_addmm_fwd=True,
+                output_weight_fp8=packed,
+                output_weight_scale=scales,
+                recompute_y_in_backward=recompute,
+            )
+            compare(result, quantized)
+            for actual, expected in zip(
+                torch.autograd.grad(result, values, seed), ref, strict=True
+            ):
+                compare(actual, expected)

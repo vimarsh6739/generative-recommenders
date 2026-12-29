@@ -336,8 +336,8 @@ def _hstu_output_fp8_quantize_kernel(  # noqa: C901, TR001
     centered = tl.where(mask, x - mean, 0.0)
     variance = tl.sum(centered * centered, axis=0) / D
     rstd = tl.rsqrt(variance + eps)
-    weight = tl.load(WEIGHT + cols, mask=mask).to(tl.float32)
-    bias = tl.load(BIAS + cols, mask=mask).to(tl.float32)
+    weight = tl.load(WEIGHT + cols, mask=mask, other=0.0).to(tl.float32)
+    bias = tl.load(BIAS + cols, mask=mask, other=0.0).to(tl.float32)
     y = centered * rstd * weight + bias
     sigmoid_u = tl.sigmoid(u)
     silu_u = u * sigmoid_u
@@ -350,8 +350,9 @@ def _hstu_output_fp8_quantize_kernel(  # noqa: C901, TR001
     if CONCAT_U and SILU_U:
         u = silu_u
 
-    tl.store(MEAN + row, mean)
-    tl.store(RSTD + row, rstd)
+    if MEAN is not None:
+        tl.store(MEAN + row, mean)
+        tl.store(RSTD + row, rstd)
     if TRAINING:
         random_offsets = 3 * row * BLOCK_D + cols
         if CONCAT_U and CONCAT_X:
@@ -399,18 +400,9 @@ def _hstu_output_fp8_quantize_kernel(  # noqa: C901, TR001
                 0.0,
             )
 
-    row_max = tl.max(tl.abs(y))
-    if CONCAT_U:
-        row_max = tl.maximum(row_max, tl.max(tl.abs(u)))
-    if CONCAT_X:
-        row_max = tl.maximum(row_max, tl.max(tl.abs(x)))
-    row_max = tl.maximum(row_max, FP8_EPS)
-    inverse_scale = FP8_MAX / row_max
-    tl.store(SCALE + row, 1.0 / inverse_scale)
-
     output_offset = row_offset * stride_y
-    if CONCAT_U and CONCAT_X:
-        if SAVE_Y:
+    if SAVE_Y:
+        if CONCAT_U and CONCAT_X:
             tl.store(Y + output_offset + cols, u.to(Y.dtype.element_ty), mask=mask)
             tl.store(Y + output_offset + D + cols, x.to(Y.dtype.element_ty), mask=mask)
             tl.store(
@@ -418,57 +410,69 @@ def _hstu_output_fp8_quantize_kernel(  # noqa: C901, TR001
                 y.to(Y.dtype.element_ty),
                 mask=mask,
             )
-        tl.store(
-            Y_FP8 + output_offset + cols,
-            (u * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
-        tl.store(
-            Y_FP8 + output_offset + D + cols,
-            (x * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
-        tl.store(
-            Y_FP8 + output_offset + 2 * D + cols,
-            (y * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
-    elif CONCAT_U:
-        if SAVE_Y:
+        elif CONCAT_U:
             tl.store(Y + output_offset + cols, u.to(Y.dtype.element_ty), mask=mask)
             tl.store(Y + output_offset + D + cols, y.to(Y.dtype.element_ty), mask=mask)
-        tl.store(
-            Y_FP8 + output_offset + cols,
-            (u * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
-        tl.store(
-            Y_FP8 + output_offset + D + cols,
-            (y * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
-    elif CONCAT_X:
-        if SAVE_Y:
+        elif CONCAT_X:
             tl.store(Y + output_offset + cols, x.to(Y.dtype.element_ty), mask=mask)
             tl.store(Y + output_offset + D + cols, y.to(Y.dtype.element_ty), mask=mask)
-        tl.store(
-            Y_FP8 + output_offset + cols,
-            (x * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
-        tl.store(
-            Y_FP8 + output_offset + D + cols,
-            (y * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
-    else:
-        if SAVE_Y:
+        else:
             tl.store(Y + output_offset + cols, y.to(Y.dtype.element_ty), mask=mask)
-        tl.store(
-            Y_FP8 + output_offset + cols,
-            (y * inverse_scale).to(Y_FP8.dtype.element_ty),
-            mask=mask,
-        )
+    # Only the full-precision value carries a cotangent in training.
+    if Y_FP8 is not None:
+        row_max = tl.max(tl.abs(y))
+        if CONCAT_U:
+            row_max = tl.maximum(row_max, tl.max(tl.abs(u)))
+        if CONCAT_X:
+            row_max = tl.maximum(row_max, tl.max(tl.abs(x)))
+        row_max = tl.maximum(row_max, FP8_EPS)
+        inverse_scale = FP8_MAX / row_max
+        tl.store(SCALE + row, 1.0 / inverse_scale)
+
+        if CONCAT_U and CONCAT_X:
+            tl.store(
+                Y_FP8 + output_offset + cols,
+                (u * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
+            tl.store(
+                Y_FP8 + output_offset + D + cols,
+                (x * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
+            tl.store(
+                Y_FP8 + output_offset + 2 * D + cols,
+                (y * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
+        elif CONCAT_U:
+            tl.store(
+                Y_FP8 + output_offset + cols,
+                (u * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
+            tl.store(
+                Y_FP8 + output_offset + D + cols,
+                (y * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
+        elif CONCAT_X:
+            tl.store(
+                Y_FP8 + output_offset + cols,
+                (x * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
+            tl.store(
+                Y_FP8 + output_offset + D + cols,
+                (y * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
+        else:
+            tl.store(
+                Y_FP8 + output_offset + cols,
+                (y * inverse_scale).to(Y_FP8.dtype.element_ty),
+                mask=mask,
+            )
 
 
 def triton_hstu_output_fp8_quantize_fwd(
@@ -563,6 +567,87 @@ def triton_hstu_output_fp8_quantize_fwd(
         num_warps,
         seed,
     )
+
+
+_fp8_hstu_vjp = vtc.autodiff(
+    _hstu_output_fp8_quantize_kernel,
+    fast_math=True,
+    zeroed_grad_args=("X", "U", "WEIGHT", "BIAS"),
+)
+
+
+def triton_hstu_output_fp8_quantize_bwd(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    u: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    BLOCK_D: int,
+    num_warps: int,
+    eps: float,
+    dropout_ratio: float,
+    training: bool,
+    silu_u: bool,
+    concat_u: bool,
+    concat_x: bool,
+    mul_u_activation_type: str,
+    seed: int,
+    compute_y: bool,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
+]:
+    """Replay the full-precision HSTU value with its original Philox counters."""
+    n, d = x.shape
+    y = (
+        torch.empty_like(dy, memory_format=torch.contiguous_format)
+        if compute_y
+        else None
+    )
+    if not n:
+        return (
+            torch.zeros_like(x),
+            torch.zeros_like(u),
+            torch.zeros_like(weight),
+            torch.zeros_like(bias),
+            y,
+        )
+    x, u, dy = x.contiguous(), u.contiguous(), dy.contiguous()
+    acc_type = _affine_accumulator_dtype(n)
+    w, b = weight.to(acc_type).contiguous(), bias.to(acc_type).contiguous()
+    dx, du, dw, db = (torch.zeros_like(t) for t in (x, u, w, b))
+    # Quantization is not part of this pullback. Recompute mean and
+    # reciprocal standard deviation rather than saving a new tape.
+    _fp8_hstu_vjp[(n,)](
+        vtc.Duplicated(x, dx),
+        vtc.Duplicated(u, du),
+        vtc.Duplicated(y, dy.clone())
+        if compute_y
+        else vtc.DuplicatedNoNeed.from_seed(dy),
+        None,
+        vtc.Duplicated(w, dw),
+        vtc.Duplicated(b, db),
+        None,
+        None,
+        None,
+        d,
+        eps,
+        seed,
+        dropout_ratio,
+        x.stride(0),
+        u.stride(0),
+        dy.stride(0),
+        SILU_U=silu_u,
+        BLOCK_D=BLOCK_D,
+        TRAINING=training,
+        CONCAT_U=concat_u,
+        CONCAT_X=concat_x,
+        MUL_U_ACTIVATION_TYPE=mul_u_activation_type,
+        SAVE_Y=True,
+        FP8_MAX=_FP8_MAX,
+        FP8_EPS=_FP8_EPS,
+        num_warps=num_warps,
+    )
+    return dx, du, dw.to(weight.dtype), db.to(bias.dtype), y
 
 
 # Adapted from FBGEMM GPU's experimental row-wise FP8 Triton GEMM.

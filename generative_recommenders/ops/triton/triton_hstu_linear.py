@@ -36,6 +36,7 @@ from generative_recommenders.common import (
 from generative_recommenders.ops.triton.triton_addmm import maybe_triton_addmm_fwd
 from generative_recommenders.ops.triton.triton_fp8 import (
     triton_fp8_rowwise_addmm_fwd,
+    triton_hstu_output_fp8_quantize_bwd,
     triton_hstu_output_fp8_quantize_fwd,
     triton_quantize_fp8_per_row,
 )
@@ -2376,7 +2377,15 @@ class HSTUComputeOutputFunction(torch.autograd.Function):
         else:
             out = maybe_triton_addmm_fwd(x=y, w=output_weight, y=x)
 
-        saved_tensors = [attn, u, norm_weight, norm_bias, mean, rstd, output_weight]
+        saved_tensors = [
+            attn,
+            u,
+            norm_weight,
+            norm_bias,
+            None if fp8_in_addmm_fwd else mean,
+            None if fp8_in_addmm_fwd else rstd,
+            output_weight,
+        ]
         if not recompute_y_in_backward:
             assert y is not None
             saved_tensors.append(y)
@@ -2471,6 +2480,27 @@ class HSTUComputeOutputFunction(torch.autograd.Function):
                     concat_ux=ctx.concat_u and ctx.concat_x,
                     num_heads=ctx.num_heads,
                     linear_dim=ctx.linear_dim,
+                    compute_y=ctx.recompute_y_in_backward,
+                )
+            )
+        elif ctx.fp8_in_addmm_fwd:
+            dattn, du, d_norm_weight, d_norm_bias, y = (
+                triton_hstu_output_fp8_quantize_bwd(
+                    dy=dy,
+                    x=attn,
+                    u=u,
+                    weight=norm_weight,
+                    bias=norm_bias,
+                    BLOCK_D=ctx.BLOCK_D,
+                    num_warps=ctx.num_warps,
+                    eps=ctx.eps,
+                    dropout_ratio=ctx.dropout_ratio,
+                    training=ctx.training,
+                    silu_u=ctx.silu_u,
+                    concat_u=ctx.concat_u,
+                    concat_x=ctx.concat_x,
+                    mul_u_activation_type=ctx.mul_u_activation_type,
+                    seed=ctx.seed,
                     compute_y=ctx.recompute_y_in_backward,
                 )
             )

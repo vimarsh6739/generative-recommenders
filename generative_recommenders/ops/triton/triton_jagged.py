@@ -1890,16 +1890,26 @@ _concat_prefix_vjp = vtc.autodiff(
 )
 
 
+def _concat_input(x):
+    # Give even an entirely empty side valid storage for VTC's disjointness
+    # checks. No row selects that side. Return the original gradient shape.
+    if not x.numel():
+        dummy = x.new_empty((1, x.size(-1)))
+        grad = torch.zeros_like(dummy)
+        return dummy, grad, grad[:0].view_as(x)
+    x = x.contiguous()
+    grad = torch.zeros_like(x)
+    return x, grad, grad
+
+
 def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
-    # Normalize strides for paired primal/gradient pointers. In particular,
-    # a dense side arrives with a batch dimension and replace can skip rows.
-    a, b = a.contiguous(), b.contiguous()
-    da, db = torch.zeros_like(a), torch.zeros_like(b)
     if dy.numel() == 0:
-        return da, db
+        return torch.zeros_like(a), torch.zeros_like(b)
+    a, da, result_a = _concat_input(a)
+    b, db, result_b = _concat_input(b)
     if ctx.use_lb:
         triton_concat_lb_vjp(a, b, offsets_a, offsets_b, dy, da, db, ctx.is_replace)
-        return da, db
+        return result_a, result_b
     width = dy.size(1)
     batches = (offsets_b if ctx.is_dense_a else offsets_a).size(0) - 1
     grid = (ctx.max_seq_len, batches)
@@ -1931,7 +1941,7 @@ def _concat_backward(ctx, a, b, offsets_a, offsets_b, dy):
         BLOCK_D=triton.next_power_of_2(width),
         **options,
     )
-    return da, db
+    return result_a, result_b
 
 
 class _Concat2DJaggedFunction(torch.autograd.Function):

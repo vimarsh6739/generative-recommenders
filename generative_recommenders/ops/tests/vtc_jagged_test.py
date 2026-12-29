@@ -129,3 +129,15 @@ class JaggedTest(unittest.TestCase):
 
     def test_split(self):
         self.split()
+
+    def test_concat_empty_side(self):
+        for multi, lb in ((False, False), (True, False), (False, True)):
+            ops.set_split_concat_2d_jagged_multirow_kernel(multi)
+            ops.set_split_concat_2d_jagged_lb_kernel(lb)
+            for na, nb in ((0, 3), (5, 0), (0, 0)):
+                a = torch.randn(na, 7, device="cuda", requires_grad=True)
+                b = torch.randn(nb, 7, device="cuda", requires_grad=True)
+                y = ops.triton_concat_2D_jagged(
+                    5, a, b, offsets([na]), offsets([nb])
+                )
+                check_vjp((y,), (torch.cat((a, b)),), (a, b))

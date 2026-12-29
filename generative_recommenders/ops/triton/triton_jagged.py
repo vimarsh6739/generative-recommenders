@@ -377,7 +377,7 @@ def jagged_dense_bmm_broadcast_add_kernel(
     Out,
     AUTOTUNE_MAX_SEQ_LEN,
     N,
-    K,
+    K: tl.constexpr,
     stride_jm,
     stride_db,
     stride_dk,
@@ -742,6 +742,79 @@ def _jagged_jagged_bmm_reduce_sum_splitk(  # noqa: TR001
             )
 
 
+_BMM_REVERSE_CONFIG = _get_bmm_configs()[0]
+_bmm_vjp = vtc.autodiff(
+    jagged_dense_bmm_broadcast_add_kernel.fn,
+    fast_math=True,
+    zeroed_grad_args=("Jagged", "Dense"),
+)
+_bmm_add_vjp = vtc.autodiff(
+    jagged_dense_bmm_broadcast_add_kernel.fn,
+    fast_math=True,
+    zeroed_grad_args=("Jagged", "Dense", "Bias"),
+)
+
+
+def _bmm_backward(ctx, dy):
+    offsets, x, w, bias = ctx.saved_tensors
+    has_bias = bias is not None
+    if not dy.numel():
+        return torch.zeros_like(x), torch.zeros_like(w), (
+            torch.zeros_like(bias) if has_bias else None
+        )
+    # More than one output tile can contribute to the same shadow. Keep
+    # those partial sums in FP32, matching the primal dot accumulator.
+    x_type, w_type = x.dtype, w.dtype
+    batch, k, n = w.shape
+    x, w = x.float().contiguous(), w.float()
+    if k == 0:
+        # No loads from either operand. Use distinct, non-null storage for
+        # output disjointness and keep differentiating the additive input.
+        x = x.new_zeros(x.shape[0], 1)
+        w = w.new_zeros(batch, 1, n)
+    dx = torch.zeros_like(x)
+    dw = torch.zeros_like(w)
+    if w.stride() != dw.stride():
+        w = w.contiguous()
+        dw = torch.zeros_like(w)
+    if has_bias:
+        bias_type = bias.dtype
+        bias = bias.float().contiguous()
+        db = torch.zeros_like(bias)
+    # Forward tuning can select a tile whose two differentiated dots exceed
+    # the device shared-memory limit. Keep the first existing 64x64x32 tile
+    # for the combined reverse and leave forward tuning unrestricted.
+    config = _BMM_REVERSE_CONFIG.all_kwargs()
+    grid = (
+        triton.cdiv(n, config["BLOCK_N"]),
+        triton.cdiv(ctx.max_seq_len, config["BLOCK_M"]),
+        batch,
+    )
+    kernel = _bmm_add_vjp if has_bias else _bmm_vjp
+    tune_key = fine_grained_autotune_max_seq_len if has_bias else autotune_max_seq_len
+    kernel[grid](
+        seq_offsets=vtc.Const(offsets),
+        Jagged=vtc.Duplicated(x, dx),
+        Dense=vtc.Duplicated(w, dw),
+        Bias=vtc.Duplicated(bias, db) if has_bias else vtc.Const(0),
+        Out=vtc.DuplicatedNoNeed.from_seed(dy),
+        AUTOTUNE_MAX_SEQ_LEN=tune_key(ctx.max_seq_len),
+        N=n,
+        K=k,
+        stride_jm=x.stride(0),
+        stride_db=w.stride(0),
+        stride_dk=w.stride(1),
+        stride_dn=w.stride(2),
+        stride_bias_b=bias.stride(0) if has_bias else 0,
+        stride_om=n,
+        HAS_BIAS=has_bias,
+        ALLOW_TF32=ctx.allow_tf32,
+        ELEMENTWISE=ctx.elementwise,
+        **config,
+    )
+    return dx[:, :k].to(x_type), dw[:, :k].to(w_type), db.to(bias_type) if has_bias else None
+
+
 class _JaggedDenseBmmFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]
@@ -783,73 +856,16 @@ class _JaggedDenseBmmFunction(torch.autograd.Function):
             ELEMENTWISE=False,
         )
 
-        ctx.save_for_backward(seq_offsets, jagged, dense)
-        ctx.B = B
+        ctx.save_for_backward(seq_offsets, jagged, dense, None)
+        ctx.allow_tf32 = torch.backends.cuda.matmul.allow_tf32
         ctx.max_seq_len = max_seq_len
-        ctx.K = K
-        ctx.D = D
+        ctx.elementwise = False
         return bmm_out
 
     @staticmethod
-    # pyre-ignore[14]
-    def backward(
-        ctx, d_bmm_out: torch.Tensor
-    ) -> Tuple[None, None, torch.Tensor, torch.Tensor]:
-        seq_offsets, jagged, dense = ctx.saved_tensors
-        d_jagged = torch.empty_like(jagged)
-        d_dense = torch.empty_like(dense)
-
-        grid = lambda meta: (  # noqa E731
-            triton.cdiv(ctx.D, meta["BLOCK_N"]),
-            triton.cdiv(ctx.max_seq_len, meta["BLOCK_M"]),
-            ctx.B,
-        )
-        jagged_dense_bmm_broadcast_add_kernel[grid](
-            seq_offsets=seq_offsets,
-            Jagged=d_bmm_out,
-            Dense=dense,
-            Bias=None,
-            Out=d_jagged,
-            AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(ctx.max_seq_len),
-            N=ctx.D,
-            K=ctx.K,
-            stride_jm=d_bmm_out.stride(0),
-            stride_db=dense.stride(0),
-            stride_dk=dense.stride(2),
-            stride_dn=dense.stride(1),
-            stride_bias_b=0,
-            stride_om=d_jagged.stride(0),
-            HAS_BIAS=False,
-            ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
-            ELEMENTWISE=False,
-        )
-
-        grid = lambda meta: (  # noqa E731
-            triton.cdiv(ctx.D, meta["BLOCK_M"]),
-            triton.cdiv(ctx.K, meta["BLOCK_N"]),
-            ctx.B,
-        )
-        _jagged_jagged_bmm_reduce_sum[grid](
-            seq_offsets=seq_offsets,
-            JaggedA=jagged,
-            JaggedB=d_bmm_out,
-            Out=d_dense,
-            ReduceOut=None,
-            M=ctx.D,
-            N=ctx.K,
-            AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(ctx.max_seq_len),
-            stride_ak=jagged.stride(0),
-            stride_bk=d_bmm_out.stride(0),
-            stride_ob=d_dense.stride(0),
-            stride_om=d_dense.stride(1),
-            stride_on=d_dense.stride(2),
-            stride_orb=0,
-            stride_orn=0,
-            REDUCE_JAGGEDB=False,
-            ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
-        )
-
-        return None, None, d_jagged, d_dense
+    def backward(ctx, d_bmm_out: torch.Tensor):
+        dx, dw, _ = _bmm_backward(ctx, d_bmm_out)
+        return None, None, dx, dw
 
 
 def _get_jagged_dense_broadcast_add_configs() -> List[triton.Config]:
@@ -1354,12 +1370,10 @@ class _JaggedDenseBmmAddFunction(torch.autograd.Function):
         elementwise: bool = False,
     ):
         bw = _blackwell_jagged_bmm()
-        ctx.blackwell = bw is not None and bw.enabled(jagged, elementwise)
         out = None
-        if ctx.blackwell:
+        if bw is not None and bw.enabled(jagged, elementwise):
             jagged = switch_to_contiguous_if_needed(jagged)
             bias = switch_to_contiguous_if_needed(bias)
-            B, K, N = dense.shape[0], jagged.shape[1], dense.shape[2]
             out = bw.forward(
                 max_seq_len,
                 fine_grained_autotune_max_seq_len(max_seq_len),
@@ -1376,89 +1390,24 @@ class _JaggedDenseBmmAddFunction(torch.autograd.Function):
                 bias = bias.to(jagged.dtype)
                 # Ensure seq_offsets is int64 (required by CUDA kernel)
                 seq_offsets = seq_offsets.to(torch.int64)
-                _, K = jagged.shape
-                B, _, N = dense.shape
                 out = torch.ops.jagged_dense_bmm_broadcast_add.jagged_dense_bmm_broadcast_add_fwd(
                     max_seq_len, seq_offsets, jagged, dense, bias, elementwise
                 )
             else:
-                out, B, K, N = triton_jagged_dense_bmm_add_fwd(
+                out, _, _, _ = triton_jagged_dense_bmm_add_fwd(
                     max_seq_len, seq_offsets, jagged, dense, bias, elementwise
                 )
 
-        ctx.save_for_backward(seq_offsets, jagged, dense)
-        ctx.B = B
+        ctx.save_for_backward(seq_offsets, jagged, dense, bias)
+        ctx.allow_tf32 = torch.backends.cuda.matmul.allow_tf32
         ctx.max_seq_len = max_seq_len
-        ctx.K = K
-        ctx.N = N
         ctx.elementwise = elementwise
-        ctx.use_splitk_bwd = get_use_splitk_jagged_dense_bmm_bwd()
         return out
 
     @staticmethod
-    # pyre-ignore[14]
-    def backward(
-        ctx, d_out: torch.Tensor
-    ) -> Tuple[None, None, torch.Tensor, torch.Tensor, torch.Tensor, None]:
-        seq_offsets, jagged, dense = ctx.saved_tensors
-        if get_cuda_jagged_dense_bmm_bwd():
-            d_jagged, d_dense, d_bias = (
-                torch.ops.jagged_dense_bmm_broadcast_add.jagged_dense_bmm_broadcast_add_bwd(
-                    ctx.max_seq_len,
-                    d_out,
-                    seq_offsets.to(torch.int64),
-                    jagged,
-                    dense,
-                    ctx.elementwise,
-                )
-            )
-            return None, None, d_jagged, d_dense, d_bias, None
-
-        # The CUDA kernels need sm90 and the Blackwell kernels sm100, so the
-        # Blackwell path only replaces the Triton kernels below.
-        bw = _blackwell_jagged_bmm() if ctx.blackwell else None
-        d_jagged = (
-            bw.backward_jagged(seq_offsets, dense, d_out) if bw is not None else None
-        )
-        if d_jagged is None:
-            d_jagged = triton_jagged_dense_bmm_add_bwd_jagged(
-                ctx.max_seq_len,
-                seq_offsets,
-                torch.empty_like(jagged),
-                dense,
-                d_out,
-                ctx.K,
-                ctx.B,
-                ctx.N,
-            )
-        dense_grads = (
-            bw.backward_dense(
-                ctx.max_seq_len,
-                fine_grained_autotune_max_seq_len(ctx.max_seq_len),
-                seq_offsets,
-                jagged,
-                d_out,
-                ctx.B,
-            )
-            if bw is not None
-            else None
-        )
-        if dense_grads is None:
-            dense_grads = triton_jagged_dense_bmm_add_bwd_dense_bias(
-                ctx.max_seq_len,
-                seq_offsets,
-                jagged,
-                torch.empty_like(dense),
-                ctx.B,
-                ctx.K,
-                ctx.N,
-                d_out,
-                ctx.elementwise,
-                ctx.use_splitk_bwd,
-            )
-        d_dense, d_bias = dense_grads
-
-        return None, None, d_jagged, d_dense, d_bias, None
+    def backward(ctx, d_out: torch.Tensor):
+        dx, dw, db = _bmm_backward(ctx, d_out)
+        return None, None, dx, dw, db, None
 
 
 @triton.jit

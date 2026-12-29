@@ -842,7 +842,10 @@ def _weighted_norm_backward(dy, x, weight, bias, mean, rstd, eps, block_d, swish
     config = _norm_config(
         _weighted_layer_norm_fwd, key, (x, x, weight, bias, mean, rstd)
     )
-    acc_type = _affine_accumulator_dtype(n)
+    # The signed Swish partials can cancel even with only 37 rows.
+    # Widen the shared gradients so a different order of atomic additions
+    # in a traced replay does not change the rounded FP32 result.
+    acc_type = torch.float64 if swish else _affine_accumulator_dtype(n)
     saved = (
         config is not None
         and x.is_contiguous()

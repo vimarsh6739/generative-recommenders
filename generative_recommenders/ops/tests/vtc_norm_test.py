@@ -115,6 +115,30 @@ class NormTest(unittest.TestCase):
         self.check_case("swish", torch.bfloat16, affine_dtype=torch.bfloat16)
         self.check_case("traceable", torch.float16)
 
+    def test_swish_short_reduction(self):
+        # Upstream traces a 37 x 48 Swish loss with increasing cotangents.
+        # The same eager pullback must also be consistent across launches.
+        torch.manual_seed(1)
+        x, w, b = args = [
+            torch.randn(*shape, device="cuda", requires_grad=True)
+            for shape in ((37, 48), (48,), (48,))
+        ]
+        y = ops.triton_traceable_swish_layer_norm(x, [48], w, b, 1e-5)
+        dy = torch.arange(y.numel(), device=y.device, dtype=y.dtype).view_as(y)
+        oracle = x.double() * torch.sigmoid(
+            torch.nn.functional.layer_norm(
+                x.double(), (48,), w.double(), b.double(), 1e-5
+            )
+        )
+        expected = torch.autograd.grad(oracle, args, dy.double())
+        first = torch.autograd.grad(y, args, dy, retain_graph=True)
+        for got, ref in zip(first, expected, strict=True):
+            self.assertLess(float((got - ref).norm() / ref.norm()), 1e-5)
+        for _ in range(9):
+            torch.testing.assert_close(
+                torch.autograd.grad(y, args, dy, retain_graph=True), first
+            )
+
     def test_unit_scale_partial_sums(self):
         torch.manual_seed(0)
         x = torch.randn(1000, 256, device="cuda")

@@ -192,3 +192,41 @@ class FP8DerivativeTest(unittest.TestCase):
                 torch.autograd.grad(result, values, seed), ref, strict=True
             ):
                 compare(actual, expected)
+
+    def test_addmm_training_surrogate(self):
+        torch.manual_seed(817)
+        for rows, cols, k, matrix, fast, dtype in (
+            (32, 48, 64, False, True, torch.bfloat16),
+            (129, 95, 73, False, False, torch.float32),
+            (131, 91, 71, True, True, torch.float32),
+        ):
+
+            def rand(*shape):
+                return torch.randn(*shape, device="cuda", dtype=dtype)
+
+            bias = rand(rows, cols) if matrix else rand(2 * cols)[::2]
+            a, b = rand(rows, k), rand(cols, k).T
+            qa, sa = fp8.triton_quantize_fp8_per_row(a)
+            qb, sb = fp8.triton_quantize_fp8_per_row(b.T)
+            dy = rand(rows, cols * 2)[:, ::2]
+            saved = (bias, a, b, qa, qb, sa, sb, dy)
+            copies = [t.clone() for t in saved]
+            expected = (qa.double() @ qb.double().T) * sa.double()[
+                :, None
+            ] * sb.double()[None, :] + bias.double()
+            # The public training contract has two different mathematical
+            # functions for the output and its surrogate gradient.
+            leaves = [t.double().requires_grad_() for t in (bias, a, b)]
+            c, x, w = leaves
+            grad = torch.autograd.grad(c + x @ w, leaves, dy.double())
+            inputs = [t.requires_grad_() for t in (bias, a, b)]
+            y = fp8.triton_fp8_rowwise_addmm(*inputs, qa, qb, sa, sb, dtype, fast)
+            compare(y, expected)
+            for factor in (1, 0, 1):
+                actual = torch.autograd.grad(
+                    y, inputs, dy if factor else torch.zeros_like(dy), retain_graph=True
+                )
+                for value, target in zip(actual, grad, strict=True):
+                    compare(value, target * factor)
+            for value, copy in zip(saved, copies, strict=True):
+                torch.testing.assert_close(value.float(), copy.float(), rtol=0, atol=0)

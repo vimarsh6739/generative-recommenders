@@ -709,6 +709,8 @@ def _fp8_rowwise_addmm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
+    REPLAY_TILES: tl.constexpr = 0,
+    REPLAY_STEPS: tl.constexpr = 0,
 ):
     start_pid = tl.program_id(0)
     num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -717,64 +719,81 @@ def _fp8_rowwise_addmm_kernel(
     num_pid_in_group = GROUP_M * num_pid_n
     index_dtype = tl.int64 if USE_INT64 else tl.int32
 
-    for tile_id in range(start_pid, num_tiles, NUM_SMS):
-        group_id = tile_id // num_pid_in_group
-        first_pid_m = group_id * GROUP_M
-        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-        # pyrefly: ignore [unsupported-operation]
-        pid_m = first_pid_m + tile_id % group_size_m
-        pid_n = (tile_id % num_pid_in_group) // group_size_m
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        safe_m = tl.max_contiguous(
-            tl.multiple_of(tl.where(offs_m < M, offs_m, 0), BLOCK_M), BLOCK_M
-        )
-        safe_n = tl.max_contiguous(
-            tl.multiple_of(tl.where(offs_n < N, offs_n, 0), BLOCK_N), BLOCK_N
-        )
-        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k_start in range(0, tl.cdiv(K, BLOCK_K)):
-            offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
-            a = tl.load(
-                A
-                + safe_m[:, None].to(index_dtype) * stride_am
-                + offs_k[None, :] * stride_ak,
-                mask=offs_k[None, :] < K,
-                other=0.0,
+    # Keep the original dynamic persistent schedule in forward. The
+    # surrogate replay knows both loop bounds from the input shapes.
+    for tile in range(
+        0 if REPLAY_TILES else start_pid,
+        REPLAY_TILES if REPLAY_TILES else num_tiles,
+        NUM_SMS,
+    ):
+        tile_id = tile + start_pid if REPLAY_TILES else tile
+        if not REPLAY_TILES or tile_id < num_tiles:
+            group_id = tile_id // num_pid_in_group
+            first_pid_m = group_id * GROUP_M
+            group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+            # pyrefly: ignore [unsupported-operation]
+            pid_m = first_pid_m + tile_id % group_size_m
+            pid_n = (tile_id % num_pid_in_group) // group_size_m
+            offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            safe_m = tl.max_contiguous(
+                tl.multiple_of(tl.where(offs_m < M, offs_m, 0), BLOCK_M), BLOCK_M
             )
-            b = tl.load(
-                B + safe_n[None, :] * stride_bn + offs_k[:, None] * stride_bk,
-                # Triton TR003: guard both tiled dimensions explicitly.
-                mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
-                other=0.0,
+            safe_n = tl.max_contiguous(
+                tl.multiple_of(tl.where(offs_n < N, offs_n, 0), BLOCK_N), BLOCK_N
             )
-            if FAST_ACCUM:
-                # Triton TR011: keep Tensor Core behavior stable across versions.
-                accumulator = tl.dot(a, b, accumulator, allow_tf32=True)
-            else:
-                # Triton TR011: keep Tensor Core behavior stable across versions.
-                accumulator += tl.dot(a, b, allow_tf32=True)
+            accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for k_start in range(
+                0, REPLAY_STEPS if REPLAY_TILES else tl.cdiv(K, BLOCK_K)
+            ):
+                offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
+                a = tl.load(
+                    A
+                    + safe_m[:, None].to(index_dtype) * stride_am
+                    + offs_k[None, :] * stride_ak,
+                    mask=offs_k[None, :] < K,
+                    other=0.0,
+                )
+                b = tl.load(
+                    B + safe_n[None, :] * stride_bn + offs_k[:, None] * stride_bk,
+                    # Triton TR003: guard both tiled dimensions explicitly.
+                    mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
+                    other=0.0,
+                )
+                if FAST_ACCUM:
+                    # Triton TR011: keep Tensor Core behavior stable across versions.
+                    accumulator = tl.dot(
+                        a, b, accumulator, allow_tf32=A_SCALE is not None
+                    )
+                else:
+                    # Triton TR011: keep Tensor Core behavior stable across versions.
+                    accumulator += tl.dot(a, b, allow_tf32=A_SCALE is not None)
 
-        output_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-        a_scale = tl.load(A_SCALE + offs_m, mask=offs_m < M)
-        b_scale = tl.load(B_SCALE + offs_n, mask=offs_n < N)
-        accumulator *= a_scale[:, None] * b_scale[None, :]
-        if USE_1D_BIAS:
-            accumulator += tl.load(BIAS + offs_n, mask=offs_n < N)[None, :]
-        if USE_2D_BIAS:
-            accumulator += tl.load(
-                BIAS
-                + offs_m[:, None].to(index_dtype) * stride_bias_m
-                + offs_n[None, :] * stride_bias_n,
+            output_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+            # The public training rule uses the full-precision inputs,
+            # which need no row-wise dequantization.
+            if A_SCALE is not None:
+                a_scale = tl.load(A_SCALE + offs_m, mask=offs_m < M)
+                b_scale = tl.load(B_SCALE + offs_n, mask=offs_n < N)
+                accumulator *= a_scale[:, None] * b_scale[None, :]
+            if USE_1D_BIAS:
+                accumulator += tl.load(BIAS + offs_n * stride_bias_n, mask=offs_n < N)[
+                    None, :
+                ]
+            if USE_2D_BIAS:
+                accumulator += tl.load(
+                    BIAS
+                    + offs_m[:, None].to(index_dtype) * stride_bias_m
+                    + offs_n[None, :] * stride_bias_n,
+                    mask=output_mask,
+                )
+            tl.store(
+                C
+                + offs_m[:, None].to(index_dtype) * stride_cm
+                + offs_n[None, :] * stride_cn,
+                accumulator.to(C.dtype.element_ty),
                 mask=output_mask,
             )
-        tl.store(
-            C
-            + offs_m[:, None].to(index_dtype) * stride_cm
-            + offs_n[None, :] * stride_cn,
-            accumulator.to(C.dtype.element_ty),
-            mask=output_mask,
-        )
 
 
 def triton_fp8_rowwise_addmm_fwd(
@@ -824,7 +843,7 @@ def triton_fp8_rowwise_addmm_fwd(
         output.stride(0),
         output.stride(1),
         input.stride(0) if input.ndim == 2 else 0,
-        input.stride(1) if input.ndim == 2 else 0,
+        input.stride(-1),
         NUM_SMS=num_sms,
         USE_INT64=use_int64,
         USE_1D_BIAS=input.ndim == 1,
@@ -832,6 +851,62 @@ def triton_fp8_rowwise_addmm_fwd(
         FAST_ACCUM=use_fast_accum,
     )
     return output
+
+
+_fp8_surrogate_vjp = vtc.autodiff(
+    _fp8_rowwise_addmm_kernel.fn,
+    fast_math=True,
+    zeroed_grad_args=("A", "B", "BIAS"),
+)
+
+
+def _full_precision_addmm_vjp(grad, bias, mat1, mat2, fast):
+    """Follow the training surrogate, which ignores the quantization step."""
+    rows, width = grad.shape
+    k = mat1.shape[-1]
+    if not rows or not width:
+        return tuple(torch.zeros_like(t) for t in (bias, mat1, mat2))
+    # Mat2 arrives as K x N. Address it by column first like the packed
+    # operand, and give its shadow the same contiguous layout as mat2.
+    a, b, c, dc = (t.float().contiguous() for t in (mat1, mat2, bias, grad))
+    da, db, dbias = (torch.zeros_like(t) for t in (a, b, c))
+    bm, bn, bk = 64, 64, 32
+    tiles = triton.cdiv(rows, bm) * triton.cdiv(width, bn)
+    sms = torch.cuda.get_device_properties(grad.device).multi_processor_count
+    matrix = bias.ndim == 2
+    _fp8_surrogate_vjp[(min(tiles, sms),)](
+        vtc.Duplicated(a, da),
+        vtc.Duplicated(b, db),
+        vtc.DuplicatedNoNeed.from_seed(dc),
+        None,
+        None,
+        vtc.Duplicated(c, dbias),
+        rows,
+        width,
+        k,
+        a.stride(0),
+        a.stride(1),
+        b.stride(1),
+        b.stride(0),
+        dc.stride(0),
+        dc.stride(1),
+        c.stride(0) if matrix else 0,
+        c.stride(-1),
+        NUM_SMS=sms,
+        USE_INT64=max(a.numel(), b.numel(), dc.numel()) > 2**31 - 1,
+        USE_1D_BIAS=not matrix,
+        USE_2D_BIAS=matrix,
+        FAST_ACCUM=fast,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        GROUP_M=8,
+        REPLAY_TILES=tiles,
+        REPLAY_STEPS=triton.cdiv(k, bk),
+        num_warps=4,
+        num_stages=2,
+    )
+    return dbias.to(bias.dtype), da.to(mat1.dtype), db.to(mat2.dtype)
 
 
 class _TritonFP8Addmm(torch.autograd.Function):
@@ -849,8 +924,8 @@ class _TritonFP8Addmm(torch.autograd.Function):
         out_dtype: torch.dtype,
         use_fast_accum: bool,
     ) -> torch.Tensor:
-        ctx.save_for_backward(mat1, mat2)
-        ctx.input_shape = input.shape
+        ctx.save_for_backward(input, mat1, mat2)
+        ctx.use_fast_accum = use_fast_accum
         return triton_fp8_rowwise_addmm_fwd(
             input=input,
             mat1_fp8=mat1_fp8,
@@ -877,11 +952,10 @@ class _TritonFP8Addmm(torch.autograd.Function):
         None,
         None,
     ]:
-        mat1, mat2 = ctx.saved_tensors
         return (
-            grad_output.sum_to_size(ctx.input_shape),
-            torch.mm(grad_output, mat2.t()),
-            torch.mm(mat1.t(), grad_output),
+            *_full_precision_addmm_vjp(
+                grad_output, *ctx.saved_tensors, ctx.use_fast_accum
+            ),
             None,
             None,
             None,

@@ -179,7 +179,7 @@ class JaggedTest(unittest.TestCase):
         # of the packed-grid cutoff. The first two have an entire side empty
         # when there is no prefix. Include a gapped input and int32 offsets.
         for batches in (1, 5, 128, 129):
-            left = [0 if batches == 5 else (3 * i + 1) % 5 for i in range(batches)]
+            left = [0 if batches == 5 else (3 * i + 1) % 9 for i in range(batches)]
             right = [prefix + (i * 7) % 4 for i in range(batches)]
             n, m = sum(left), sum(right)
             values = torch.randn(n + m, 39, device="cuda", dtype=torch.bfloat16)
@@ -245,6 +245,18 @@ class JaggedTest(unittest.TestCase):
             self.assertEqual(tile(dtype, 2049, 128, 4, 4), (4, 4))
             self.assertEqual(tile(dtype, 1024, 64, 1, 1), (1, 2))
             self.assertEqual(tile(dtype, 1024, 32, 8, 4), (4, 4))
+
+    def test_split_multi_boundaries(self):
+        ops.set_split_concat_2d_jagged_multirow_kernel(True)
+        ops.set_split_concat_2d_jagged_lb_kernel(False)
+        self.check_split_boundaries(
+            lambda x, oa, ob, n, m: ops.triton_split_2D_jagged(
+                x, 16, oa, ob, 0, 0, n, m
+            )
+        )
+        # A packed tile can span several sequences and end in a partial row block.
+        self.assertEqual(ops._packed_split_tile(368, 128), (1, 1))
+        self.assertEqual(ops._packed_split_tile(7506, 32), (16, 4))
 
     def test_split_multi(self):
         self.split(multi=True)

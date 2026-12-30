@@ -38,6 +38,13 @@ def _split_warps(elements):
     return min(8, max(1, elements // 128))
 
 
+def _packed_split_tile(rows, cols):
+    # Leave hundreds of programs for short sequences. On longer inputs,
+    # amortize the offset loads over at most 16 rows / 1024 padded elements.
+    tile = max(1, min(16, 1024 // cols, triton.next_power_of_2(rows) // 512))
+    return tile, _split_warps(tile * cols)
+
+
 @triton.jit
 def _packed_split_rows(
     row,

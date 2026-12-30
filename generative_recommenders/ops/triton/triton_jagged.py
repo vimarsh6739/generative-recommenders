@@ -47,6 +47,7 @@ from generative_recommenders.ops.triton.vtc_packing import (
     _concat_input,
     _packed_split_block,
     _packed_split_rows,
+    _packed_split_tile,
     _split_seed,
     _split_warps,
 )
@@ -1849,6 +1850,8 @@ def _triton_split_2D_jagged_internal(
         if use_multirow:
 
             def grid(meta):
+                if block_b:
+                    return (triton.cdiv(jagged_in.size(0), meta["BLOCK_N"]),)
                 return (triton.cdiv(max_seq_len, meta["BLOCK_N"]), B)
 
             split_2D_jagged_multirow[grid](
@@ -1867,6 +1870,9 @@ def _triton_split_2D_jagged_internal(
                 BLOCK_D=BLOCK_D,  # pyre-ignore[6]
                 IS_REPLACE=is_replace,  # pyre-ignore[6]
                 SKIP_LEFT=skip_left,  # pyre-ignore[6]
+                batches=B,
+                num_rows=jagged_in.size(0),
+                BLOCK_B=block_b,
             )
         else:
             split_2D_jagged[single_grid](
@@ -2149,23 +2155,30 @@ def _split_backward(ctx, values, oa, ob, da, db):
             IS_REPLACE=False,
         )
     block_d = triton.next_power_of_2(ctx.D)
+    block_b = _packed_split_block(values.size(0), ctx.B)
     if ctx.multirow:
         options.update(ctx.config.all_kwargs())
-        options["BLOCK_N"], options["num_warps"] = _split_reverse_tile(
-            values.dtype,
-            ctx.B * ctx.max_seq_len,
-            block_d,
-            options["BLOCK_N"],
-            options["num_warps"],
-        )
-        options["SKIP_LEFT"] = ctx.skip_left
-        grid = (triton.cdiv(ctx.max_seq_len, options["BLOCK_N"]), ctx.B)
+        if not ctx.n_prefix_to_right:
+            options.update(batches=ctx.B, num_rows=values.size(0), BLOCK_B=block_b)
+        if block_b and not ctx.n_prefix_to_right:
+            rows, warps = _packed_split_tile(values.size(0), block_d)
+            grid = (triton.cdiv(values.size(0), rows),)
+        else:
+            rows, warps = _split_reverse_tile(
+                values.dtype,
+                ctx.B * ctx.max_seq_len,
+                block_d,
+                options["BLOCK_N"],
+                options["num_warps"],
+            )
+            grid = (triton.cdiv(ctx.max_seq_len, rows), ctx.B)
+        options.update(BLOCK_N=rows, num_warps=warps)
     else:
-        block_b = _packed_split_block(values.size(0), ctx.B)
-        options.update(batches=ctx.B, BLOCK_B=block_b, SKIP_LEFT=ctx.skip_left)
+        options.update(batches=ctx.B, BLOCK_B=block_b)
         if block_b:
             grid = (values.size(0),)
             options["num_warps"] = _split_warps(block_d)
+    options["SKIP_LEFT"] = ctx.skip_left
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
@@ -2725,76 +2738,46 @@ def split_2D_jagged_w_prefix_multirow(
     BLOCK_N: tl.constexpr,
     IS_REPLACE: tl.constexpr,
     SKIP_LEFT: tl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    batches=0,
+    num_rows=0,
+    BLOCK_B: tl.constexpr = 0,
 ):
-    off_z = tl.program_id(1)
-    off_block_n = tl.program_id(0)
-
-    if IS_DENSE_A:
-        seq_start_b = tl.load(OffsetsB + off_z)
-        seq_end_b = tl.load(OffsetsB + off_z + 1)
-        seq_start_a = off_z * DenseSize
-        seq_len_a = DenseSize
-        seq_len_b = seq_end_b - seq_start_b
-    elif IS_DENSE_B:
-        seq_start_a = tl.load(OffsetsA + off_z)
-        seq_end_a = tl.load(OffsetsA + off_z + 1)
-        seq_len_a = seq_end_a - seq_start_a
-        seq_start_b = off_z * DenseSize
-        seq_len_b = DenseSize
-    else:
-        seq_start_a = tl.load(OffsetsA + off_z)
-        seq_end_a = tl.load(OffsetsA + off_z + 1)
-        seq_len_a = seq_end_a - seq_start_a
-        seq_start_b = tl.load(OffsetsB + off_z)
-        seq_end_b = tl.load(OffsetsB + off_z + 1)
-        seq_len_b = seq_end_b - seq_start_b
-
-    if IS_REPLACE:
-        seq_len = seq_len_a
-    else:
-        seq_len = seq_len_a + seq_len_b
-
-    if IS_REPLACE:
-        seq_start = seq_start_a
-        out_seq_b_start = seq_len_a - seq_len_b
-    else:
-        seq_start = seq_start_a + seq_start_b
-        out_seq_b_start = seq_len_a + n_prefix_to_B
-
-    start_n = off_block_n * BLOCK_N
-    offs_n = start_n + tl.arange(0, BLOCK_N)
-    offs_d = tl.arange(0, BLOCK_D)
-    # This mask already covers every access, including completely empty
-    # tiles. An outer branch would force private copies of both seeds.
-    valid_mask = offs_n < seq_len
-
-    in_ptrs = (
-        JaggedIn
-        + (seq_start + offs_n[:, None]).to(tl.int64) * stride_id
-        + offs_d[None, :]
-    )
-
-    v = tl.load(in_ptrs, mask=valid_mask[:, None] & (offs_d[None, :] < D), other=0.0)
-
-    to_a_mask = (offs_n < out_seq_b_start) & (offs_n >= n_prefix_to_B) & valid_mask
-    to_b_mask = ~to_a_mask & valid_mask
-
-    if not SKIP_LEFT:
-        off_a = offs_n - n_prefix_to_B
-        out_a_ptrs = (
-            OutA
-            + (off_a[:, None] + seq_start_a).to(tl.int64) * stride_ad
-            + offs_d[None, :]
+    rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    cols = tl.arange(0, BLOCK_D)
+    if BLOCK_B:
+        row_a, row_b, use_a = _packed_split_rows(
+            rows,
+            OffsetsA,
+            OffsetsB,
+            DenseSize,
+            DenseSize,
+            n_prefix_to_B,
+            batches,
+            BLOCK_B,
+            IS_DENSE_A,
+            IS_DENSE_B,
         )
-        tl.store(out_a_ptrs, v, mask=to_a_mask[:, None] & (offs_d[None, :] < D))
+        valid = rows < num_rows
+    else:
+        rows, row_a, row_b, use_a, valid = _split_sequence_rows(
+            rows,
+            DenseSize,
+            OffsetsA,
+            OffsetsB,
+            n_prefix_to_B,
+            IS_DENSE_A,
+            IS_DENSE_B,
+            IS_REPLACE,
+        )
 
-    prefix_mask = offs_n < n_prefix_to_B
-
-    off_b = tl.where(prefix_mask, offs_n, offs_n - out_seq_b_start + n_prefix_to_B)
-    out_b_ptrs = (
-        OutB + (off_b[:, None] + seq_start_b).to(tl.int64) * stride_bd + offs_d[None, :]
-    )
-    tl.store(out_b_ptrs, v, mask=to_b_mask[:, None] & (offs_d[None, :] < D))
+    mask = valid[:, None] & (cols[None, :] < D)
+    ptrs = JaggedIn + rows[:, None].to(tl.int64) * stride_id + cols[None, :]
+    v = tl.load(ptrs, mask=mask, other=0.0)
+    if not SKIP_LEFT:
+        out_a = OutA + row_a[:, None].to(tl.int64) * stride_ad + cols[None, :]
+        tl.store(out_a, v, mask=use_a[:, None] & mask)
+    out_b = OutB + row_b[:, None].to(tl.int64) * stride_bd + cols[None, :]
+    tl.store(out_b, v, mask=~use_a[:, None] & mask)
 
 
 @triton_autotune(
@@ -2819,6 +2802,9 @@ def split_2D_jagged_multirow(
     BLOCK_N: tl.constexpr,
     IS_REPLACE: tl.constexpr,
     SKIP_LEFT: tl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    batches=0,
+    num_rows=0,
+    BLOCK_B: tl.constexpr = 0,
 ):
     split_2D_jagged_w_prefix_multirow(
         JaggedIn,
@@ -2838,6 +2824,9 @@ def split_2D_jagged_multirow(
         BLOCK_N,
         IS_REPLACE,
         SKIP_LEFT,
+        batches,
+        num_rows,
+        BLOCK_B,
     )
 
 

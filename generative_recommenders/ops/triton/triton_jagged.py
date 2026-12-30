@@ -52,6 +52,7 @@ from generative_recommenders.ops.triton.vtc_packing import (
     _split_reverse_tile,
     _split_scan_width,
     _split_seed,
+    _split_sequence_rows,
     _split_warps,
 )
 from generative_recommenders.ops.utils import is_sm90, is_sm90_plus
@@ -1607,52 +1608,6 @@ def concat_2D_jagged_jagged_w_prefix(
 
 
 @triton.jit
-def _split_sequence_rows(
-    off_n,
-    DenseSize,
-    OffsetsA,
-    OffsetsB,
-    n_prefix_to_B,
-    IS_DENSE_A: tl.constexpr,
-    IS_DENSE_B: tl.constexpr,
-    IS_REPLACE: tl.constexpr,
-):
-    off_z = tl.program_id(1)
-    if IS_DENSE_A:
-        seq_start_a = off_z * DenseSize
-        seq_len_a = DenseSize
-    else:
-        seq_start_a = tl.load(OffsetsA + off_z)
-        seq_len_a = tl.load(OffsetsA + off_z + 1) - seq_start_a
-    if IS_DENSE_B:
-        seq_start_b = off_z * DenseSize
-        seq_len_b = DenseSize
-    else:
-        seq_start_b = tl.load(OffsetsB + off_z)
-        seq_len_b = tl.load(OffsetsB + off_z + 1) - seq_start_b
-    if IS_REPLACE:
-        seq_len = seq_len_a
-        seq_start = seq_start_a
-        out_seq_b_start = seq_len_a - seq_len_b
-    else:
-        seq_len = seq_len_a + seq_len_b
-        seq_start = seq_start_a + seq_start_b
-        out_seq_b_start = seq_len_a + n_prefix_to_B
-
-    use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
-    off_b = tl.where(
-        off_n < n_prefix_to_B, off_n, off_n - out_seq_b_start + n_prefix_to_B
-    )
-    return (
-        seq_start + off_n,
-        seq_start_a + off_n - n_prefix_to_B,
-        seq_start_b + off_b,
-        use_a,
-        off_n < seq_len,
-    )
-
-
-@triton.jit
 def split_2D_jagged_w_prefix(
     JaggedIn,
     DenseSize,
@@ -1692,6 +1647,7 @@ def split_2D_jagged_w_prefix(
     else:
         row, row_a, row_b, use_a, valid = _split_sequence_rows(
             row,
+            DenseSize,
             DenseSize,
             OffsetsA,
             OffsetsB,
@@ -2737,6 +2693,7 @@ def split_2D_jagged_w_prefix_multirow(
     else:
         rows, row_a, row_b, use_a, valid = _split_sequence_rows(
             rows,
+            DenseSize,
             DenseSize,
             OffsetsA,
             OffsetsB,

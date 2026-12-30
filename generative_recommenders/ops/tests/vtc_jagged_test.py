@@ -386,6 +386,29 @@ class JaggedTest(unittest.TestCase):
                     pos += left + r
                 check_vjp(actual, (a[:0], torch.cat(keep)), (x,))
 
+    def test_tensor_split_boundaries(self):
+        with patch.object(tensor, "is_sm100_plus", return_value=False):
+            self.check_split_boundaries(
+                lambda x, oa, ob, n, m: tensor.triton_split_2D_jagged(
+                    16, x, n, m, None, None, oa, ob, 2
+                ),
+                prefix=2,
+            )
+            # Dense right. Use negative, overlapping views as cotangents.
+            x = torch.randn(15, 35, device="cuda", requires_grad=True)
+            actual = tensor.triton_split_2D_jagged(
+                10, x, 6, 9, None, 3, offsets([2, 4, 0]), None
+            )
+            expected = (torch.cat((x[:2], x[5:9])), torch.cat((x[2:5], x[9:])))
+            check_vjp(actual, expected, (x,))
+            buf = torch.randn_like(x)
+            saved = buf.clone()
+            pair = (torch._neg_view(buf[:6]), buf[3:12])
+            got = torch.autograd.grad(actual, x, pair)
+            want = torch.autograd.grad(expected, x, pair)
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+            torch.testing.assert_close(buf, saved, rtol=0, atol=0)
+
     def test_tensor_split_multi(self):
         self.tensor_split(True)
 

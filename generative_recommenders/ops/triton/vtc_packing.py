@@ -127,3 +127,50 @@ def _packed_split_rows(
     rank = tl.maximum(tl.max(tl.minimum(progress, 2 * a_end), axis=-1), 0)
     row_a = rank >> 1
     return row_a, row - row_a, (rank & 1) != 0
+
+
+@triton.jit
+def _split_sequence_rows(
+    off_n,
+    DenseA,
+    DenseB,
+    OffsetsA,
+    OffsetsB,
+    n_prefix_to_B,
+    IS_DENSE_A: tl.constexpr,
+    IS_DENSE_B: tl.constexpr,
+    IS_REPLACE: tl.constexpr,
+):
+    off_z = tl.program_id(1)
+    if IS_DENSE_A:
+        seq_start_a = off_z * DenseA
+        seq_len_a = DenseA
+    else:
+        seq_start_a = tl.load(OffsetsA + off_z)
+        seq_len_a = tl.load(OffsetsA + off_z + 1) - seq_start_a
+    if IS_DENSE_B:
+        seq_start_b = off_z * DenseB
+        seq_len_b = DenseB
+    else:
+        seq_start_b = tl.load(OffsetsB + off_z)
+        seq_len_b = tl.load(OffsetsB + off_z + 1) - seq_start_b
+    if IS_REPLACE:
+        seq_len = seq_len_a
+        seq_start = seq_start_a
+        out_seq_b_start = seq_len_a - seq_len_b
+    else:
+        seq_len = seq_len_a + seq_len_b
+        seq_start = seq_start_a + seq_start_b
+        out_seq_b_start = seq_len_a + n_prefix_to_B
+
+    use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
+    off_b = tl.where(
+        off_n < n_prefix_to_B, off_n, off_n - out_seq_b_start + n_prefix_to_B
+    )
+    return (
+        seq_start + off_n,
+        seq_start_a + off_n - n_prefix_to_B,
+        seq_start_b + off_b,
+        use_a,
+        off_n < seq_len,
+    )

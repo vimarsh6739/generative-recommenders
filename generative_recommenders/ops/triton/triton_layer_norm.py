@@ -856,6 +856,13 @@ def _weighted_norm_backward(dy, x, weight, bias, mean, rstd, eps, block_d, swish
     )
     if config is None:
         config = dict(BLOCK_N=1, num_warps=min(max(block_d // 256, 1), 8))
+    # A forward tile can have as few as one row. At large N, let VTC
+    # reduce more rows per program before the two shared FP64 updates.
+    # Bound the working set and leave saved-output launches unchanged.
+    if not saved and not swish and n >= 4096:
+        rows = min(32, 4096 // block_d)
+        if rows > config["BLOCK_N"]:
+            config = dict(BLOCK_N=rows, num_warps=8)
     # The primal converts these operands to FP32 at the load.
     x, dy = x.contiguous(), dy.contiguous()
     w, b = weight.to(acc_type).contiguous(), bias.to(acc_type).contiguous()

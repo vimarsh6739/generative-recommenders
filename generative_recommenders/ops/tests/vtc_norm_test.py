@@ -110,6 +110,12 @@ class NormTest(unittest.TestCase):
         self.check_case("weighted", torch.bfloat16, padded=True)
         self.check_case("weighted", torch.float32, rows=0)
 
+    def test_long_weighted(self):
+        # Exercise a partial final row tile with full and padded features.
+        self.check_case("weighted", torch.float32, rows=8193, width=128)
+        self.check_case("weighted", torch.bfloat16, rows=4097, width=193, padded=True)
+        self.check_case("weighted", torch.float16, rows=4096, width=37)
+
     def test_swish(self):
         self.check_case("swish", torch.float32)
         self.check_case("swish", torch.bfloat16, affine_dtype=torch.bfloat16)

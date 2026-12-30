@@ -159,6 +159,29 @@ class JaggedTest(unittest.TestCase):
     def test_helion_split(self):
         self.split(helion=True)
 
+    def test_helion_split_tile_boundaries(self):
+        # Cross a row tile, an empty sequence and the feature-loop bound.
+        # Also pass two views of a single cotangent allocation.
+        for width, dtype in (
+            (67, torch.float32),
+            (129, torch.bfloat16),
+            (1025, torch.float32),
+        ):
+            x = torch.randn(12, width, device="cuda", dtype=dtype, requires_grad=True)
+            oa, ob = offsets([3, 0, 0, 3]), offsets([2, 0, 4, 0])
+            for skip in (False, True):
+                actual = ops.helion_split_2D_jagged(x, 5, oa, ob, skip_left=skip)
+                left = torch.cat((x[:3], x[9:]))
+                expected = (left[:0] if skip else left, x[3:9])
+                check_vjp(actual, expected, (x,))
+                seeds = torch.randn_like(x)
+                saved = seeds.clone()
+                pair = (seeds[:0] if skip else seeds[:6], seeds[6:])
+                got = torch.autograd.grad(actual, x, pair)
+                want = torch.autograd.grad(expected, x, pair)
+                torch.testing.assert_close(got, want, rtol=0, atol=0)
+                torch.testing.assert_close(seeds, saved, rtol=0, atol=0)
+
     def tensor_concat(self, multi):
         for dense, prefix in ((True, 0), (False, 2)):
             lengths = [8, 8, 8] if dense else [8, 0, 11]

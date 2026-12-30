@@ -2889,81 +2889,85 @@ def _helion_split_2d_jagged_kernel(
         has_work = (seq_offset < total_len) & (seq_offset + _BLOCK_SIZE_0 > len_a)
     else:
         has_work = total_len > seq_offset
-    if has_work:
-        # Generate row indices for this sequence block
-        seq_range = tl.arange(0, _BLOCK_SIZE_0)
-        seq_offset_i32 = tl.cast(seq_offset, tl.int32)
-        row_indices = seq_range + seq_offset_i32
+    # An early return lets the reverse prove it can borrow the two seeds
+    # when the feature loop has a single iteration.
+    if not has_work:
+        return
 
-        # Create masks for valid rows and parts A/B
-        total_len_i32 = tl.cast(total_len[None], tl.int32)
-        len_a_i32 = tl.cast(len_a[None], tl.int32)
-        valid_mask = row_indices < total_len_i32
-        is_part_a = row_indices < len_a_i32
-        is_part_b = (row_indices >= len_a_i32) & valid_mask
+    # Generate row indices for this sequence block
+    seq_range = tl.arange(0, _BLOCK_SIZE_0)
+    seq_offset_i32 = tl.cast(seq_offset, tl.int32)
+    row_indices = seq_range + seq_offset_i32
 
-        # Extract scalar values once
-        input_start_i64 = tl.cast(input_start[None, None], tl.int64)
-        out_a_start_i64 = tl.cast(out_a_start[None, None], tl.int64)
-        out_b_start_i64 = tl.cast(out_b_start[None, None], tl.int64)
+    # Create masks for valid rows and parts A/B
+    total_len_i32 = tl.cast(total_len[None], tl.int32)
+    len_a_i32 = tl.cast(len_a[None], tl.int32)
+    valid_mask = row_indices < total_len_i32
+    is_part_a = row_indices < len_a_i32
+    is_part_b = (row_indices >= len_a_i32) & valid_mask
 
-        # Process features in smaller tiles
-        for feature_offset in tl.range(
-            0,
-            D,
-            _BLOCK_SIZE_1,
-            loop_unroll_factor=1,
-            num_stages=4,
-            disallow_acc_multi_buffer=True,
-            flatten=True,
-        ):
-            feature_indices = feature_offset + tl.arange(0, _BLOCK_SIZE_1).to(tl.int32)
+    # Extract scalar values once
+    input_start_i64 = tl.cast(input_start[None, None], tl.int64)
+    out_a_start_i64 = tl.cast(out_a_start[None, None], tl.int64)
+    out_b_start_i64 = tl.cast(out_b_start[None, None], tl.int64)
 
-            # Compute D constant and feature mask once per feature iteration
-            D_i64 = tl.cast(D, tl.int64)
-            D_i32 = tl.cast(D, tl.int32)
-            feature_mask = feature_indices < D_i32
+    # Process features in smaller tiles
+    for feature_offset in tl.range(
+        0,
+        D,
+        _BLOCK_SIZE_1,
+        loop_unroll_factor=1,
+        num_stages=4,
+        disallow_acc_multi_buffer=True,
+        flatten=True,
+    ):
+        feature_indices = feature_offset + tl.arange(0, _BLOCK_SIZE_1).to(tl.int32)
 
-            # Compute input pointers shared by parts A and B
-            row_subscript = tl.cast(row_indices[:, None], tl.int64)
-            input_row = input_start_i64 + row_subscript
-            input_ptrs = values_flat + input_row * D_i64 + feature_indices[None, :]
+        # Compute D constant and feature mask once per feature iteration
+        D_i64 = tl.cast(D, tl.int64)
+        D_i32 = tl.cast(D, tl.int32)
+        feature_mask = feature_indices < D_i32
 
-            # Parts A and B are masked separately, so SKIP_LEFT elides the left
-            # read too; out_a_flat is 0-row and never dereferenced.
-            if not SKIP_LEFT:
-                # Compute pointers for part A
-                out_a_row = out_a_start_i64 + row_subscript
-                out_a_ptrs = out_a_flat + out_a_row * D_i64 + feature_indices[None, :]
+        # Compute input pointers shared by parts A and B
+        row_subscript = tl.cast(row_indices[:, None], tl.int64)
+        input_row = input_start_i64 + row_subscript
+        input_ptrs = values_flat + input_row * D_i64 + feature_indices[None, :]
 
-                mask_a = (
-                    is_part_a[:, None] & valid_mask[:, None] & feature_mask[None, :]
-                )
+        # Parts A and B are masked separately, so SKIP_LEFT elides the left
+        # read too; out_a_flat is 0-row and never dereferenced.
+        if not SKIP_LEFT:
+            # Compute pointers for part A
+            out_a_row = out_a_start_i64 + row_subscript
+            out_a_ptrs = out_a_flat + out_a_row * D_i64 + feature_indices[None, :]
 
-                # Load and store part A data
-                slice_a = tl.load(
-                    input_ptrs,
-                    mask_a,
-                    other=0,
-                    eviction_policy="evict_first",
-                )
-                tl.store(out_a_ptrs, slice_a, mask_a)
+            mask_a = (
+                is_part_a[:, None] & valid_mask[:, None] & feature_mask[None, :]
+            )
 
-            # Compute pointers for part B
-            row_minus_len_a = row_subscript - tl.cast(len_a_i32, tl.int64)
-            out_b_row = out_b_start_i64 + row_minus_len_a
-            out_b_ptrs = out_b_flat + out_b_row * D_i64 + feature_indices[None, :]
-
-            mask_b = is_part_b[:, None] & feature_mask[None, :]
-
-            # Load and store part B data
-            slice_b = tl.load(
+            # Load and store part A data
+            slice_a = tl.load(
                 input_ptrs,
-                mask_b,
+                mask_a,
                 other=0,
                 eviction_policy="evict_first",
             )
-            tl.store(out_b_ptrs, slice_b, mask_b)
+            tl.store(out_a_ptrs, slice_a, mask_a)
+
+        # Compute pointers for part B
+        row_minus_len_a = row_subscript - tl.cast(len_a_i32, tl.int64)
+        out_b_row = out_b_start_i64 + row_minus_len_a
+        out_b_ptrs = out_b_flat + out_b_row * D_i64 + feature_indices[None, :]
+
+        mask_b = is_part_b[:, None] & feature_mask[None, :]
+
+        # Load and store part B data
+        slice_b = tl.load(
+            input_ptrs,
+            mask_b,
+            other=0,
+            eviction_policy="evict_first",
+        )
+        tl.store(out_b_ptrs, slice_b, mask_b)
 
 
 _helion_split_vjp = vtc.autodiff(
@@ -3018,13 +3022,21 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
         values = values.contiguous()
         dx = torch.zeros_like(values)
         if values.numel():
-            rows, cols, warps, stages = _helion_split_config(values)
-            grid = ((oa.size(0) - 1) * triton.cdiv(ctx.max_seq_len, rows),)
+            # Bound the two live masked gradients and their 64-bit indices.
+            # Cover a whole row when possible, with two elements per lane
+            # for narrow rows. Keep the forward grid for very sparse batches
+            # that would overflow CUDA's grid-x limit after retiling.
+            cols = min(1024, triton.next_power_of_2(values.size(1)))
+            rows, warps, stages = max(1, 256 // cols), 4, 1
+            batch = oa.size(0) - 1
+            if batch * triton.cdiv(ctx.max_seq_len, rows) >= 2**31:
+                rows, cols, warps, stages = _helion_split_config(values)
+            grid = (batch * triton.cdiv(ctx.max_seq_len, rows),)
             _helion_split_vjp[grid](
                 vtc.Const(oa),
                 vtc.Const(ob),
                 vtc.Duplicated(values, dx),
-                _split_seed(da),
+                vtc.Const(0) if ctx.skip_left else _split_seed(da),
                 _split_seed(db),
                 ctx.max_seq_len,
                 values.size(1),

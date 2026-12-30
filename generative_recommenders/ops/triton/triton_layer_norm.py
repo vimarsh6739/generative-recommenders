@@ -32,6 +32,7 @@ from generative_recommenders.common import (
     switch_to_contiguous_if_needed,
     triton_autotune,
 )
+from generative_recommenders.ops.triton.vtc_buffers import cast_tensors, zeroed_like
 from generative_recommenders.ops.utils import (
     is_sm100_plus,
     is_sm90,
@@ -865,8 +866,12 @@ def _weighted_norm_backward(dy, x, weight, bias, mean, rstd, eps, block_d, swish
             config = dict(BLOCK_N=rows, num_warps=8)
     # The primal converts these operands to FP32 at the load.
     x, dy = x.contiguous(), dy.contiguous()
-    w, b = weight.to(acc_type).contiguous(), bias.to(acc_type).contiguous()
-    dx, dw, db = (torch.zeros_like(t) for t in (x, w, b))
+    # The small affine pair shares casts and fills. Keep the large
+    # activation gradient on its own full-grid initialization.
+    w, b = cast_tensors((weight, bias), (acc_type, acc_type))
+    w, b = w.contiguous(), b.contiguous()
+    dx = torch.zeros_like(x)
+    dw, db = zeroed_like((w, b))
     reverse = _weighted_ln_saved if saved else _weighted_ln_combined
     reverse[(triton.cdiv(n, config["BLOCK_N"]),)](
         vtc.Duplicated(x, dx),
@@ -886,7 +891,8 @@ def _weighted_norm_backward(dy, x, weight, bias, mean, rstd, eps, block_d, swish
         COMPUTE_MEAN_AND_RSTD=True,
         **config,
     )
-    return dx, dw.to(weight.dtype), db.to(bias.dtype)
+    dw, db = cast_tensors((dw, db), (weight.dtype, bias.dtype))
+    return dx, dw, db
 
 
 @maybe_register_custom_op(

@@ -82,7 +82,10 @@ class NormTest(unittest.TestCase):
             expected = torch.autograd.grad(
                 ref, oracle, seed.double(), retain_graph=True
             )
-            for got, want in zip(actual, expected, strict=True):
+            pointers = {t.untyped_storage().data_ptr() for t in actual if t.numel()}
+            self.assertEqual(len(pointers), sum(t.numel() > 0 for t in actual))
+            for got, want, src in zip(actual, expected, tensors, strict=True):
+                self.assertEqual(got.dtype, src.dtype)
                 check(got, want)
             torch.testing.assert_close(seed, original, rtol=0, atol=0)
             torch.testing.assert_close(saved_outputs, tuple(clones), rtol=0, atol=0)
@@ -115,6 +118,9 @@ class NormTest(unittest.TestCase):
         self.check_case("weighted", torch.float32, rows=8193, width=128)
         self.check_case("weighted", torch.bfloat16, rows=4097, width=193, padded=True)
         self.check_case("weighted", torch.float16, rows=4096, width=37)
+        self.check_case(
+            "weighted", torch.bfloat16, rows=4115, width=65, affine_dtype=torch.bfloat16
+        )
 
     def test_swish(self):
         self.check_case("swish", torch.float32)

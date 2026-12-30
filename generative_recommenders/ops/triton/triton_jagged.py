@@ -449,7 +449,9 @@ def jagged_dense_bmm_broadcast_add_kernel(
         else:
             bias_ptrs = Bias + off_b.to(tl.int64) * stride_bias_b + offs_n
             bias = tl.load(bias_ptrs, mask=offs_n < N)
-            accumulator += bias[None, :].to(tl.float32)
+            # Widen before adding the singleton axis. In reverse the row
+            # reduction then stays in FP32 all the way to the bias gradient.
+            accumulator += bias.to(tl.float32)[None, :]
 
     out = accumulator.to(Out.dtype.element_ty)
 
@@ -742,7 +744,6 @@ def _jagged_jagged_bmm_reduce_sum_splitk(  # noqa: TR001
             )
 
 
-_BMM_REVERSE_CONFIG = _get_bmm_configs()[0]
 _bmm_vjp = vtc.autodiff(
     jagged_dense_bmm_broadcast_add_kernel.fn,
     fast_math=True,
@@ -762,40 +763,46 @@ def _bmm_backward(ctx, dy):
         return torch.zeros_like(x), torch.zeros_like(w), (
             torch.zeros_like(bias) if has_bias else None
         )
-    # More than one output tile can contribute to the same shadow. Keep
-    # those partial sums in FP32, matching the primal dot accumulator.
+    # Preserve narrow dot operands. VTC can accumulate into FP32 across
+    # programs when the primal and its FP32 gradient have matching strides.
     x_type, w_type = x.dtype, w.dtype
     batch, k, n = w.shape
-    x, w = x.float().contiguous(), w.float()
+    if x_type not in (torch.bfloat16, torch.float16) or w_type != x_type:
+        x, w = x.float(), w.float()
+    x = x.contiguous()
+    if not w.is_contiguous() and not w.mT.is_contiguous():
+        w = w.contiguous()
     if k == 0:
-        # No loads from either operand. Use distinct, non-null storage for
-        # output disjointness and keep differentiating the additive input.
+        # There is no product to promote the broadcast to FP32. Prevent
+        # a narrow local reduction of the seed even with a wide shadow.
+        # The masked operands still require distinct, non-null pointers.
+        dy = dy.float()
         x = x.new_zeros(x.shape[0], 1)
         w = w.new_zeros(batch, 1, n)
-    dx = torch.zeros_like(x)
-    dw = torch.zeros_like(w)
-    if w.stride() != dw.stride():
-        w = w.contiguous()
-        dw = torch.zeros_like(w)
+    dx = torch.zeros_like(x, dtype=torch.float32)
+    dw = torch.zeros_like(w, dtype=torch.float32)
+    # A packed N x K matrix can be bound in physical order. The explicit
+    # strides below still address its logical K x N layout. Both tensors
+    # then satisfy the contiguous zeroed-gradient contract without a copy.
+    dense = vtc.Duplicated(w, dw) if w.is_contiguous() else vtc.Duplicated(w.mT, dw.mT)
     if has_bias:
         bias_type = bias.dtype
-        bias = bias.float().contiguous()
-        db = torch.zeros_like(bias)
-    # Forward tuning can select a tile whose two differentiated dots exceed
-    # the device shared-memory limit. Keep the first existing 64x64x32 tile
-    # for the combined reverse and leave forward tuning unrestricted.
-    config = _BMM_REVERSE_CONFIG.all_kwargs()
-    grid = (
-        triton.cdiv(n, config["BLOCK_N"]),
-        triton.cdiv(ctx.max_seq_len, config["BLOCK_M"]),
-        batch,
-    )
+        if bias_type not in (torch.float16, torch.bfloat16):
+            bias = bias.float()
+        bias = bias.contiguous()
+        db = torch.zeros_like(bias, dtype=torch.float32)
+    # Reverse carries two dots. Subdivide small grids to expose parallel
+    # work. On longer rows, reduce more terms per program and keep grid-y
+    # within the same limit as the smallest forward tile.
+    tiles = batch * triton.cdiv(n, 32) * triton.cdiv(ctx.max_seq_len, 32)
+    block_m, block_n, warps = (16, 16, 2) if tiles < 128 else (64, 32, 8)
+    grid = (triton.cdiv(n, block_n), triton.cdiv(ctx.max_seq_len, block_m), batch)
     kernel = _bmm_add_vjp if has_bias else _bmm_vjp
     tune_key = fine_grained_autotune_max_seq_len if has_bias else autotune_max_seq_len
     kernel[grid](
         seq_offsets=vtc.Const(offsets),
         Jagged=vtc.Duplicated(x, dx),
-        Dense=vtc.Duplicated(w, dw),
+        Dense=dense,
         Bias=vtc.Duplicated(bias, db) if has_bias else vtc.Const(0),
         Out=vtc.DuplicatedNoNeed.from_seed(dy),
         AUTOTUNE_MAX_SEQ_LEN=tune_key(ctx.max_seq_len),
@@ -810,7 +817,11 @@ def _bmm_backward(ctx, dy):
         HAS_BIAS=has_bias,
         ALLOW_TF32=ctx.allow_tf32,
         ELEMENTWISE=ctx.elementwise,
-        **config,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=32,
+        num_warps=warps,
+        num_stages=1,
     )
     return dx[:, :k].to(x_type), dw[:, :k].to(w_type), db.to(bias_type) if has_bias else None
 

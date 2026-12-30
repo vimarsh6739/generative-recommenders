@@ -59,6 +59,7 @@ class BmmTest(unittest.TestCase):
 
     def test_broadcast(self):
         self.check_product("broadcast", torch.float32)
+        self.check_product("broadcast", torch.float16)
 
     def test_no_bias(self):
         self.check_product("none", torch.float32)
@@ -68,6 +69,36 @@ class BmmTest(unittest.TestCase):
 
     def test_zero_width(self):
         self.check_product("broadcast", torch.float32, k=0)
+
+    def test_narrow_tile_cancellation(self):
+        # The first two rows share a tile. Rounding their partial to the
+        # input dtype loses the unit before a later tile cancels the scale.
+        lengths = [73, 0, 131, 17]
+        offsets = torch.tensor([0, *lengths], device="cuda").cumsum(0)
+        for dtype, scale in ((torch.bfloat16, 256), (torch.float16, 2048)):
+            for k in (35, 0):
+                x, w, b = inputs = [
+                    torch.ones(shape, device="cuda", dtype=dtype, requires_grad=True)
+                    for shape in ((sum(lengths), k), (4, k, 47), (4, 47))
+                ]
+                y = ops.triton_jagged_dense_bmm_add(max(lengths), offsets, x, w, b)
+                seed = torch.zeros_like(y)
+                seed[0, 0], seed[1, 0], seed[72, 0] = scale, 1, -scale
+                original = seed.clone()
+                xx, ww, bb = oracle = [
+                    t.detach().double().requires_grad_() for t in inputs
+                ]
+                ref = torch.cat(
+                    [
+                        v @ m + bias
+                        for v, m, bias in zip(xx.split(lengths), ww, bb, strict=True)
+                    ]
+                )
+                got = torch.autograd.grad(y, inputs, seed)
+                expected = torch.autograd.grad(ref, oracle, seed.double())
+                for actual, truth in zip((y, *got), (ref, *expected), strict=True):
+                    torch.testing.assert_close(actual.double(), truth, rtol=0, atol=0)
+                torch.testing.assert_close(seed, original, rtol=0, atol=0)
 
     def test_wide_sparse_grid(self):
         # The upstream storage test uses this grid with random dense lengths.

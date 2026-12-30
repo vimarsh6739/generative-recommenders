@@ -284,6 +284,45 @@ class JaggedTest(unittest.TestCase):
     def test_split_prefix_multi(self):
         self.split(multi=True, prefix=2)
 
+    def test_split_lb_boundaries(self):
+        ops.set_split_concat_2d_jagged_multirow_kernel(False)
+        ops.set_split_concat_2d_jagged_lb_kernel(True)
+        self.check_split_boundaries(
+            lambda x, oa, ob, n, m: ops.triton_split_2D_jagged(
+                x, 16, oa, ob, 0, 0, n, m
+            )
+        )
+        # Hit the tile search with strided offsets, a repeated boundary,
+        # a partial tile and an inactive left destination.
+        for width in (32, 67):
+            x = torch.randn(
+                6149, width, device="cuda", dtype=torch.float16, requires_grad=True
+            )
+            both = torch.stack((offsets([2049, 0, 2048]), offsets([3, 0, 2049])), dim=1)
+            for skip in (False, True):
+                actual = ops.triton_split_2D_jagged(
+                    x, 4097, both[:, 0], both[:, 1], 0, 0, 4097, 2052, skip_left=skip
+                )
+                a = torch.cat((x[:2049], x[2052:4100]))
+                b = torch.cat((x[2049:2052], x[4100:]))
+                check_vjp(actual, (x[:0] if skip else a, b), (x,))
+
+    def test_split_lb_aligned_large_batch(self):
+        # Large batches with aligned rows retain the output-side grid.
+        ops.set_split_concat_2d_jagged_lb_kernel(True)
+        n = 129
+        x = torch.randn(
+            4 * n, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        parts = x.view(n, 4, 32)
+        a = parts[:, :3].reshape(-1, 32)
+        b = parts[:, 3]
+        for skip in (False, True):
+            actual = ops.triton_split_2D_jagged(
+                x, 4, offsets([3] * n), offsets([1] * n), 0, 0, 3 * n, n, skip_left=skip
+            )
+            check_vjp(actual, (a[:0] if skip else a, b), (x,))
+
     def test_split_lb(self):
         self.split(lb=True)
 

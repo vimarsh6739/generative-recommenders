@@ -14,9 +14,9 @@
 
 """Load-balanced Triton kernels for jagged+jagged concat and split.
 
-Tile output rows and binary-search offsets to find each row's batch.
-Split reuses concat's forward and backward kernels in reverse. With
-skip_left, split returns an empty A and zeros A's rows in the input gradient.
+Tile packed rows and search offsets to find each row's batch. The split
+primal also serves as the original concat backward. With skip_left, split
+returns an empty A and zeros A's rows in the input gradient.
 With is_replace, concat instead writes A's rows with the last len(B[z]) rows
 of each A[z] taken from B[z]; each B[z] must fit in its A[z].
 
@@ -32,7 +32,12 @@ import triton
 # @manual=//triton:triton
 import triton.language as tl
 import vtc
-from generative_recommenders.ops.triton.vtc_packing import _split_seed
+from generative_recommenders.ops.triton.vtc_packing import (
+    _packed_split_block,
+    _packed_split_rows,
+    _packed_split_tile,
+    _split_seed,
+)
 
 _NUM_WARPS = 2
 
@@ -345,12 +350,70 @@ def _concat_2D_jagged_jagged_lb_bwd(  # noqa: TR001
     ROW_ALIGN: tl.constexpr = 1,
     TILE_SEARCH_A: tl.constexpr = False,
     TILE_SEARCH_B: tl.constexpr = False,
+    num_rows=0,
+    PACKED: tl.constexpr = False,
+    BLOCK_B: tl.constexpr = 0,
+    SKIP_LEFT: tl.constexpr = False,
 ):
-    # Programs [0, blocks_a) write GradA and the rest write GradB. Each branch
-    # stores into its own destination so the stores stay contiguous.
     pid = tl.program_id(0)
     blocks_a = tl.cdiv(NA, BLOCK_N)
-    if pid < blocks_a:
+    if PACKED:
+        # Own an input tile, including any A rows omitted by skip_left.
+        # The grid remains proportional to the packed length, and VTC can
+        # prove that reverse programs never update the same address.
+        first = pid * BLOCK_N
+        rows = first + tl.arange(0, BLOCK_N)
+        if TILE_SEARCH_A or TILE_SEARCH_B or not BLOCK_B:
+            # Search the combined boundaries once for the whole tile and
+            # refine only the range of sequences intersecting that tile.
+            lo, hi = _lb_find_batch_bounds(
+                OffsetsA,
+                stride_oa,
+                OffsetsB,
+                stride_ob,
+                first,
+                tl.minimum(first + BLOCK_N, num_rows) - 1,
+                NUM_BATCH,
+                SEARCH_STEPS,
+                True,
+            )
+            z = _lb_narrow_batches(
+                OffsetsA, stride_oa, OffsetsB, stride_ob, rows, lo, hi, True
+            )
+            end_a = tl.load(OffsetsA + (z + 1) * stride_oa)
+            start_b = tl.load(OffsetsB + z * stride_ob)
+            use_a = rows < end_a + start_b
+            row_a = rows - start_b
+            row_b = rows - end_a
+        else:
+            row_a, row_b, use_a = _packed_split_rows(
+                rows,
+                OffsetsA,
+                OffsetsB,
+                0,
+                0,
+                0,
+                NUM_BATCH,
+                BLOCK_B,
+                False,
+                False,
+                stride_oa,
+                stride_ob,
+            )
+
+        cols = tl.arange(0, BLOCK_D)
+        mask = (rows[:, None] < num_rows) & (cols[None, :] < D)
+        if SKIP_LEFT:
+            mask = mask & ~use_a[:, None]
+        ptrs = Grad + rows[:, None].to(tl.int64) * stride_gr + cols[None, :] * stride_gc
+        v = tl.load(ptrs, mask=mask, other=0.0)
+        if not SKIP_LEFT:
+            out_a = GradA + row_a[:, None].to(tl.int64) * D + cols[None, :]
+            tl.store(out_a, v, mask=mask & use_a[:, None])
+        out_b = GradB + row_b[:, None].to(tl.int64) * D + cols[None, :]
+        tl.store(out_b, v, mask=mask & ~use_a[:, None])
+    elif pid < blocks_a:
+        # The original output-side layout also handles replacement.
         _concat_2D_jagged_jagged_lb_bwd_side(
             Grad,
             OffsetsA,
@@ -502,15 +565,6 @@ def triton_concat_2D_jagged_jagged_lb_bwd(
     A 0-row d_values_a skips the A side, so only d_values_b is written. With
     is_replace, d_out is [Na, D] and the replaced A rows get zero gradient.
     """
-    na, d = d_values_a.shape
-    nb = d_values_b.size(0)
-    if (na == 0 and nb == 0) or d == 0:
-        return
-    num_batch = offsets_a.size(0) - 1
-    if num_batch == 0:
-        d_values_a.zero_()
-        d_values_b.zero_()
-        return
     _launch_split(d_out, offsets_a, offsets_b, d_values_a, d_values_b, is_replace)
 
 
@@ -524,17 +578,38 @@ _split_lb_vjp = vtc.autodiff(
 def triton_split_lb_vjp(x, oa, ob, da, db):
     x = x.contiguous()
     dx = torch.zeros_like(x)
-    if (da.numel() or db.numel()) and oa.numel() > 1:
-        _launch_split(x, oa, ob, da, db, False, dx)
+    _launch_split(x, oa, ob, da, db, False, dx, packed=True)
     return dx
 
 
 def _launch_split(
-    d_out, offsets_a, offsets_b, d_values_a, d_values_b, is_replace, dx=None
+    d_out,
+    offsets_a,
+    offsets_b,
+    d_values_a,
+    d_values_b,
+    is_replace,
+    dx=None,
+    *,
+    packed=False,
 ):
     na, d = d_values_a.shape
     nb = d_values_b.size(0)
+    if (na == 0 and nb == 0) or d == 0:
+        return
     num_batch = offsets_a.size(0) - 1
+    if num_batch == 0:
+        if dx is None:
+            d_values_a.zero_()
+            d_values_b.zero_()
+        return
+    num_rows = d_out.size(0)
+    packed = packed and 0 < num_rows < 2**30
+    block_b = _packed_split_block(num_rows, num_batch) if packed else 0
+    # Above the scan limit, the original side-specific search is cheaper
+    # for aligned widths. Keep input ownership for scalar half atomics.
+    if not block_b and d % 16 == 0:
+        packed = False
     block_d = 1 << (d - 1).bit_length()
     if block_d <= 64 and not torch.compiler.is_compiling():
         cand_n = min(512, 8192 // block_d)
@@ -550,18 +625,21 @@ def _launch_split(
     # Largest power-of-two factor (<= 16) dividing stride_gr so
     # tl.multiple_of is valid for any input stride.
     align_mask = int(stride_gr) | 16
-    grid = ((na + block_n - 1) // block_n + (nb + block_n - 1) // block_n,)
+    if packed:
+        block_n, num_warps = _packed_split_tile(num_rows, block_d)
+        grid = (triton.cdiv(num_rows, block_n),)
+    else:
+        grid = (triton.cdiv(na, block_n) + triton.cdiv(nb, block_n),)
     if dx is None:
         kernel = _concat_2D_jagged_jagged_lb_bwd
         args = d_out, offsets_a, offsets_b, d_values_a, d_values_b
     else:
         kernel = _split_lb_vjp
-        # Keep the logical lengths for the grid. Empty sides have no programs.
         args = (
             vtc.Duplicated(d_out, dx),
             vtc.Const(offsets_a),
             vtc.Const(offsets_b),
-            _split_seed(d_values_a),
+            vtc.Const(0) if packed and na == 0 else _split_seed(d_values_a),
             _split_seed(d_values_b),
         )
     kernel[grid](
@@ -581,6 +659,10 @@ def _launch_split(
         ROW_ALIGN=align_mask & -align_mask,
         TILE_SEARCH_A=tile_a,
         TILE_SEARCH_B=tile_b,
+        num_rows=num_rows,
+        PACKED=packed,
+        BLOCK_B=block_b,
+        SKIP_LEFT=packed and na == 0,
         num_warps=num_warps,
     )
 
@@ -596,9 +678,7 @@ def triton_split_2D_jagged_jagged_lb_fwd(
 
     Pass a 0-row values_a for skip_left; only values_b is written then.
     """
-    triton_concat_2D_jagged_jagged_lb_bwd(
-        values, offsets_a, offsets_b, values_a, values_b
-    )
+    _launch_split(values, offsets_a, offsets_b, values_a, values_b, False, packed=True)
 
 
 def triton_split_2D_jagged_jagged_lb_bwd(

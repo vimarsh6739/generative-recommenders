@@ -33,8 +33,9 @@ from generative_recommenders.common import (
 )
 from generative_recommenders.ops.triton.vtc_packing import (
     _concat_input,
-    _packed_split_block,
+    _multirow_split_grid,
     _packed_split_rows,
+    _split_scan_width,
     _split_seed,
     _split_sequence_rows,
     _split_warps,
@@ -126,9 +127,12 @@ def _triton_split_2D_jagged_internal(
     BLOCK_D: int,
     skip_left: bool = False,
 ) -> None:
+    block_b = _split_scan_width(jagged_in, B, max_seq_len)
     if is_sm100_plus():
 
         def grid(meta):
+            if block_b:
+                return (triton.cdiv(jagged_in.size(0), meta["BLOCK_N"]),)
             return (triton.cdiv(max_seq_len, meta["BLOCK_N"]), B)
 
         split_2D_jagged_multirow[grid](
@@ -148,6 +152,9 @@ def _triton_split_2D_jagged_internal(
             IS_DENSE_B=is_dense_b,  # pyre-ignore[6]
             BLOCK_D=BLOCK_D,  # pyre-ignore[6]
             SKIP_LEFT=skip_left,  # pyre-ignore[6]
+            batches=B,
+            num_rows=jagged_in.size(0),
+            BLOCK_B=block_b,
         )
     else:
         assert not skip_left, (
@@ -155,7 +162,6 @@ def _triton_split_2D_jagged_internal(
             "SKIP_LEFT parameter and always stores seq_len_a rows into OutA. "
             "Callers must pass `skip_left and is_sm100_plus()`."
         )
-        block_b = _packed_split_block(jagged_in.size(0), B)
         single_grid = (jagged_in.size(0),) if block_b else (max_seq_len, B)
         _split_2D_jagged[single_grid](
             JaggedIn=jagged_in,
@@ -480,68 +486,48 @@ def _split_2D_jagged_multirow(
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SKIP_LEFT: tl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    batches=0,
+    num_rows=0,
+    BLOCK_B: tl.constexpr = 0,
 ):
-    off_z = tl.program_id(1)
-    block_n = tl.program_id(0)
-
-    if IS_DENSE_A:
-        seq_start_a = off_z * MaxLenA
-        seq_len_a = MaxLenA
-    else:
-        seq_start_a = tl.load(OffsetsA + off_z)
-        seq_end_a = tl.load(OffsetsA + off_z + 1)
-        seq_len_a = seq_end_a - seq_start_a
-    if IS_DENSE_B:
-        seq_start_b = off_z * MaxLenB
-        seq_len_b = MaxLenB
-    else:
-        seq_start_b = tl.load(OffsetsB + off_z)
-        seq_end_b = tl.load(OffsetsB + off_z + 1)
-        seq_len_b = seq_end_b - seq_start_b
-    seq_len = seq_len_a + seq_len_b
-    seq_start = seq_start_a + seq_start_b
-
-    start_n = block_n * BLOCK_N
-    offs_n = start_n + tl.arange(0, BLOCK_N)
-    offs_d = tl.arange(0, BLOCK_D)
-
-    valid_mask = offs_n < seq_len
-
-    in_ptrs = (
-        JaggedIn
-        + (seq_start + offs_n[:, None]).to(tl.int64) * stride_id
-        + offs_d[None, :]
-    )
-
-    v = tl.load(in_ptrs, mask=valid_mask[:, None] & (offs_d[None, :] < D), other=0.0)
-
-    to_prefix_b_mask = (offs_n < n_prefix_to_B) & valid_mask
-    to_a_mask = (
-        (offs_n >= n_prefix_to_B) & (offs_n < seq_len_a + n_prefix_to_B) & valid_mask
-    )
-    to_suffix_b_mask = (offs_n >= seq_len_a + n_prefix_to_B) & valid_mask
-
-    out_b1_ptrs = (
-        OutB
-        + (offs_n[:, None] + seq_start_b).to(tl.int64) * stride_bd
-        + offs_d[None, :]
-    )
-    tl.store(out_b1_ptrs, v, mask=to_prefix_b_mask[:, None] & (offs_d[None, :] < D))
-
-    if not SKIP_LEFT:
-        off_a = offs_n - n_prefix_to_B
-        out_a_ptrs = (
-            OutA
-            + (off_a[:, None] + seq_start_a).to(tl.int64) * stride_ad
-            + offs_d[None, :]
+    rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    cols = tl.arange(0, BLOCK_D)
+    if BLOCK_B:
+        row_a, row_b, use_a = _packed_split_rows(
+            rows,
+            OffsetsA,
+            OffsetsB,
+            MaxLenA,
+            MaxLenB,
+            n_prefix_to_B,
+            batches,
+            BLOCK_B,
+            IS_DENSE_A,
+            IS_DENSE_B,
         )
-        tl.store(out_a_ptrs, v, mask=to_a_mask[:, None] & (offs_d[None, :] < D))
+        valid = rows < num_rows
+    else:
+        rows, row_a, row_b, use_a, valid = _split_sequence_rows(
+            rows,
+            MaxLenA,
+            MaxLenB,
+            OffsetsA,
+            OffsetsB,
+            n_prefix_to_B,
+            IS_DENSE_A,
+            IS_DENSE_B,
+            False,
+        )
 
-    off_b = offs_n - seq_len_a
-    out_b2_ptrs = (
-        OutB + (off_b[:, None] + seq_start_b).to(tl.int64) * stride_bd + offs_d[None, :]
-    )
-    tl.store(out_b2_ptrs, v, mask=to_suffix_b_mask[:, None] & (offs_d[None, :] < D))
+    mask = valid[:, None] & (cols[None, :] < D)
+    ptrs = JaggedIn + rows[:, None].to(tl.int64) * stride_id + cols[None, :]
+    v = tl.load(ptrs, mask=mask, other=0.0)
+    if not SKIP_LEFT:
+        out_a = OutA + row_a[:, None].to(tl.int64) * stride_ad + cols[None, :]
+        tl.store(out_a, v, mask=use_a[:, None] & mask)
+    # Both the prefix and suffix use the same absolute right row index.
+    out_b = OutB + row_b[:, None].to(tl.int64) * stride_bd + cols[None, :]
+    tl.store(out_b, v, mask=~use_a[:, None] & mask)
 
 
 @triton_autotune(
@@ -567,6 +553,9 @@ def split_2D_jagged_multirow(
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SKIP_LEFT: tl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    batches=0,
+    num_rows=0,
+    BLOCK_B: tl.constexpr = 0,
 ):
     _split_2D_jagged_multirow(
         JaggedIn,
@@ -586,6 +575,9 @@ def split_2D_jagged_multirow(
         BLOCK_D,
         BLOCK_N,
         SKIP_LEFT,
+        batches,
+        num_rows,
+        BLOCK_B,
     )
 
 
@@ -887,27 +879,26 @@ def _vtc_split_backward(
         if oa is not None
         else _jagged_batch_size(db.size(0), ob, max_len_b)
     )
+    block_b = _split_scan_width(values, batches, max_seq_len)
+    block_d = triton.next_power_of_2(width)
     if not multirow:
         kernel = _split_single_vjp
-        block_b = _packed_split_block(values.size(0), batches)
         grid = (values.size(0),) if block_b else (max_seq_len, batches)
-        config = dict(batches=batches, BLOCK_B=block_b)
-        if block_b:
-            config["num_warps"] = _split_warps(triton.next_power_of_2(width))
+        config = dict(num_warps=_split_warps(block_d) if block_b else 4)
     else:
         kernel = _split_multi_vjp
         config = _multirow_config(
             split_2D_jagged_multirow, width, values, oa, ob, da, db
         )
         config["SKIP_LEFT"] = skip_left
-        grid = (triton.cdiv(max_seq_len, config["BLOCK_N"]), batches)
+        grid = _multirow_split_grid(values, batches, max_seq_len, block_b, config)
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(oa),
         OffsetsB=vtc.Const(ob),
         MaxLenA=max_len_a,
         MaxLenB=max_len_b,
-        OutA=_split_seed(da),
+        OutA=vtc.Const(0) if skip_left else _split_seed(da),
         OutB=_split_seed(db),
         D=width,
         stride_id=width,
@@ -916,7 +907,9 @@ def _vtc_split_backward(
         n_prefix_to_B=prefix,
         IS_DENSE_A=oa is None,
         IS_DENSE_B=ob is None,
-        BLOCK_D=triton.next_power_of_2(width),
+        BLOCK_D=block_d,
+        batches=batches,
+        BLOCK_B=block_b,
         **config,
     )
     return dx
@@ -1194,7 +1187,11 @@ class _Split2DJaggedMultirowFunction(torch.autograd.Function):
             (total_len_b, D), device=values.device, dtype=values.dtype
         )
 
+        block_b = _split_scan_width(values, B, max_seq_len)
+
         def grid(meta):
+            if block_b:
+                return (triton.cdiv(values.size(0), meta["BLOCK_N"]),)
             return (triton.cdiv(max_seq_len, meta["BLOCK_N"]), B)
 
         split_2D_jagged_multirow[grid](
@@ -1214,6 +1211,9 @@ class _Split2DJaggedMultirowFunction(torch.autograd.Function):
             IS_DENSE_B=is_dense_right,
             BLOCK_D=BLOCK_D,
             SKIP_LEFT=skip_left,
+            batches=B,
+            num_rows=values.size(0),
+            BLOCK_B=block_b,
         )
 
         ctx.save_for_backward(offsets_left, offsets_right, values)

@@ -409,6 +409,20 @@ class JaggedTest(unittest.TestCase):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
             torch.testing.assert_close(buf, saved, rtol=0, atol=0)
 
+    def test_tensor_split_multi_boundaries(self):
+        self.check_split_boundaries(
+            lambda x, oa, ob, n, m: tensor.triton_split_2D_jagged_multirow(
+                16, x, n, m, None, None, oa, ob
+            )
+        )
+        with patch.object(tensor, "is_sm100_plus", return_value=True):
+            self.check_split_boundaries(
+                lambda x, oa, ob, n, m: tensor.triton_split_2D_jagged(
+                    16, x, n, m, None, None, oa, ob, 2
+                ),
+                prefix=2,
+            )
+
     def test_tensor_split_multi(self):
         self.tensor_split(True)
 

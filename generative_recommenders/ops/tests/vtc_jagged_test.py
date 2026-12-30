@@ -174,6 +174,38 @@ class JaggedTest(unittest.TestCase):
     def test_sparse_split(self):
         self.check_sparse_split(multi=False)
 
+    def check_split_boundaries(self, launch, prefix=0):
+        # Exercise repeated offsets, partial reduction tiles and both sides
+        # of the packed-grid cutoff. The first two have an entire side empty
+        # when there is no prefix. Include a gapped input and int32 offsets.
+        for batches in (1, 5, 128, 129):
+            left = [0 if batches == 5 else (3 * i + 1) % 5 for i in range(batches)]
+            right = [prefix + (i * 7) % 4 for i in range(batches)]
+            n, m = sum(left), sum(right)
+            values = torch.randn(n + m, 39, device="cuda", dtype=torch.bfloat16)
+            x = values[:, 1:36].requires_grad_()
+            original = values.clone()
+            parts = x.split([a + b for a, b in zip(left, right, strict=True)])
+            a, b = [], []
+            for part, size in zip(parts, left, strict=True):
+                a.append(part[prefix : prefix + size])
+                b.extend((part[:prefix], part[prefix + size :]))
+            actual = launch(x, offsets(left).int(), offsets(right).int(), n, m)
+            check_vjp(actual, (torch.cat(a), torch.cat(b)), (x,))
+            torch.testing.assert_close(values, original, rtol=0, atol=0)
+
+    def test_split_boundaries(self):
+        ops.set_split_concat_2d_jagged_multirow_kernel(False)
+        ops.set_split_concat_2d_jagged_lb_kernel(False)
+        self.check_split_boundaries(
+            lambda x, oa, ob, n, m: ops.triton_split_2D_jagged(
+                x, 16, oa, ob, 0, 0, n, m
+            )
+        )
+        # The batch scan must never overflow its doubled row coordinates.
+        self.assertEqual(ops._packed_split_block(2**30 - 1, 5), 8)
+        self.assertEqual(ops._packed_split_block(2**30, 5), 0)
+
     def test_split(self):
         self.split()
 

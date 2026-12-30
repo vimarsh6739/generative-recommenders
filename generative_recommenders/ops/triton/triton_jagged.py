@@ -43,7 +43,13 @@ from generative_recommenders.ops.triton.triton_jagged_lb import (
     triton_split_2D_jagged_jagged_lb_fwd,
 )
 from generative_recommenders.ops.triton.vtc_buffers import cast_tensors, zeroed_like
-from generative_recommenders.ops.triton.vtc_packing import _concat_input, _split_seed
+from generative_recommenders.ops.triton.vtc_packing import (
+    _concat_input,
+    _packed_split_block,
+    _packed_split_rows,
+    _split_seed,
+    _split_warps,
+)
 from generative_recommenders.ops.utils import is_sm90, is_sm90_plus
 from torch._inductor.runtime import triton_helpers
 
@@ -1597,6 +1603,52 @@ def concat_2D_jagged_jagged_w_prefix(
 
 
 @triton.jit
+def _split_sequence_rows(
+    off_n,
+    DenseSize,
+    OffsetsA,
+    OffsetsB,
+    n_prefix_to_B,
+    IS_DENSE_A: tl.constexpr,
+    IS_DENSE_B: tl.constexpr,
+    IS_REPLACE: tl.constexpr,
+):
+    off_z = tl.program_id(1)
+    if IS_DENSE_A:
+        seq_start_a = off_z * DenseSize
+        seq_len_a = DenseSize
+    else:
+        seq_start_a = tl.load(OffsetsA + off_z)
+        seq_len_a = tl.load(OffsetsA + off_z + 1) - seq_start_a
+    if IS_DENSE_B:
+        seq_start_b = off_z * DenseSize
+        seq_len_b = DenseSize
+    else:
+        seq_start_b = tl.load(OffsetsB + off_z)
+        seq_len_b = tl.load(OffsetsB + off_z + 1) - seq_start_b
+    if IS_REPLACE:
+        seq_len = seq_len_a
+        seq_start = seq_start_a
+        out_seq_b_start = seq_len_a - seq_len_b
+    else:
+        seq_len = seq_len_a + seq_len_b
+        seq_start = seq_start_a + seq_start_b
+        out_seq_b_start = seq_len_a + n_prefix_to_B
+
+    use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
+    off_b = tl.where(
+        off_n < n_prefix_to_B, off_n, off_n - out_seq_b_start + n_prefix_to_B
+    )
+    return (
+        seq_start + off_n,
+        seq_start_a + off_n - n_prefix_to_B,
+        seq_start_b + off_b,
+        use_a,
+        off_n < seq_len,
+    )
+
+
+@triton.jit
 def split_2D_jagged_w_prefix(
     JaggedIn,
     DenseSize,
@@ -1613,61 +1665,45 @@ def split_2D_jagged_w_prefix(
     IS_DENSE_B: tl.constexpr,
     BLOCK_D: tl.constexpr,
     IS_REPLACE: tl.constexpr,
+    batches=0,
+    BLOCK_B: tl.constexpr = 0,
+    SKIP_LEFT: tl.constexpr = False,
 ):
-    off_z = tl.program_id(1)
-    off_n = tl.program_id(0)
-    if IS_DENSE_A:
-        seq_start_b = tl.load(OffsetsB + off_z)
-        seq_end_b = tl.load(OffsetsB + off_z + 1)
-        seq_start_a = off_z * DenseSize
-        seq_len_a = DenseSize
-        seq_len_b = seq_end_b - seq_start_b
-    elif IS_DENSE_B:
-        seq_start_a = tl.load(OffsetsA + off_z)
-        seq_end_a = tl.load(OffsetsA + off_z + 1)
-        seq_len_a = seq_end_a - seq_start_a
-        seq_start_b = off_z * DenseSize
-        seq_len_b = DenseSize
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    if BLOCK_B:
+        row_a, row_b, use_a = _packed_split_rows(
+            row,
+            OffsetsA,
+            OffsetsB,
+            DenseSize,
+            DenseSize,
+            n_prefix_to_B,
+            batches,
+            BLOCK_B,
+            IS_DENSE_A,
+            IS_DENSE_B,
+        )
     else:
-        seq_start_a = tl.load(OffsetsA + off_z)
-        seq_end_a = tl.load(OffsetsA + off_z + 1)
-        seq_len_a = seq_end_a - seq_start_a
-        seq_start_b = tl.load(OffsetsB + off_z)
-        seq_end_b = tl.load(OffsetsB + off_z + 1)
-        seq_len_b = seq_end_b - seq_start_b
-    if IS_REPLACE:
-        seq_len = seq_len_a
-        seq_start = seq_start_a
-        out_seq_b_start = seq_len_a - seq_len_b
-    else:
-        seq_len = seq_len_a + seq_len_b
-        seq_start = seq_start_a + seq_start_b
-        out_seq_b_start = seq_len_a + n_prefix_to_B
+        row, row_a, row_b, use_a, valid = _split_sequence_rows(
+            row,
+            DenseSize,
+            OffsetsA,
+            OffsetsB,
+            n_prefix_to_B,
+            IS_DENSE_A,
+            IS_DENSE_B,
+            IS_REPLACE,
+        )
+        mask = mask & valid
 
-    offs_d = tl.arange(0, BLOCK_D)
-    # Guard every access, including the input load, with the row bound.
-    # A branch around the stores prevents VTC from borrowing both seeds.
-    d_mask = (offs_d < D) & (off_n < seq_len)
-    in_ptrs = JaggedIn + (seq_start + off_n).to(tl.int64) * stride_id + offs_d
-    v = tl.load(in_ptrs, mask=d_mask)
-
-    # Determine whether this position writes to A or B.
-    # Using mask-based stores avoids a pointer phi node (OutA vs OutB),
-    # which fails on AMD when the inductor applies tt.pointer_range asymmetrically.
-    use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
-
-    # Store to A
-    off_a = off_n - n_prefix_to_B
-    out_a_ptrs = OutA + (off_a + seq_start_a).to(tl.int64) * stride_ad + offs_d
-    tl.store(out_a_ptrs, v, mask=use_a & d_mask)
-
-    # Store to B
-    off_b = off_n - out_seq_b_start + n_prefix_to_B
-    off_b = tl.where(
-        off_n < n_prefix_to_B, off_b + out_seq_b_start - n_prefix_to_B, off_b
-    )
-    out_b_ptrs = OutB + (off_b + seq_start_b).to(tl.int64) * stride_bd + offs_d
-    tl.store(out_b_ptrs, v, mask=~use_a & d_mask)
+    # A single load gives each packed program sole ownership of its input
+    # row. Separate stores keep the two reverse seeds read-only.
+    v = tl.load(JaggedIn + row.to(tl.int64) * stride_id + cols, mask=mask)
+    if not SKIP_LEFT:
+        tl.store(OutA + row_a.to(tl.int64) * stride_ad + cols, v, mask=mask & use_a)
+    tl.store(OutB + row_b.to(tl.int64) * stride_bd + cols, v, mask=mask & ~use_a)
 
 
 @triton.jit
@@ -1686,6 +1722,9 @@ def split_2D_jagged(
     IS_DENSE_B: tl.constexpr,
     BLOCK_D: tl.constexpr,
     IS_REPLACE: tl.constexpr,
+    batches=0,
+    BLOCK_B: tl.constexpr = 0,
+    SKIP_LEFT: tl.constexpr = False,
 ):
     split_2D_jagged_w_prefix(
         JaggedIn,
@@ -1703,6 +1742,9 @@ def split_2D_jagged(
         IS_DENSE_B,
         BLOCK_D,
         IS_REPLACE,
+        batches,
+        BLOCK_B,
+        SKIP_LEFT,
     )
 
 
@@ -1736,6 +1778,9 @@ def split_2D_jagged_jagged_w_prefix(
         IS_DENSE_B=False,
         BLOCK_D=BLOCK_D,
         IS_REPLACE=False,
+        batches=0,
+        BLOCK_B=0,
+        SKIP_LEFT=False,
     )
 
 
@@ -1820,12 +1865,9 @@ def _triton_split_2D_jagged_internal(
                 SKIP_LEFT=skip_left,  # pyre-ignore[6]
             )
         else:
-            assert not skip_left, (
-                "skip_left=True reached the single-row fallback, which has no "
-                "SKIP_LEFT parameter and always stores seq_len_a rows into OutA. "
-                "Callers must pass `skip_left and _should_use_multirow()`."
-            )
-            split_2D_jagged[(max_seq_len, B)](
+            block_b = 0 if is_replace else _packed_split_block(jagged_in.size(0), B)
+            grid = (jagged_in.size(0),) if block_b else (max_seq_len, B)
+            split_2D_jagged[grid](
                 JaggedIn=jagged_in,
                 DenseSize=dense_size,
                 OffsetsA=offsets_a,
@@ -1840,6 +1882,10 @@ def _triton_split_2D_jagged_internal(
                 IS_DENSE_B=is_dense_b,  # pyre-ignore[6]
                 BLOCK_D=BLOCK_D,  # pyre-ignore[6]
                 IS_REPLACE=is_replace,  # pyre-ignore[6]
+                batches=B,
+                BLOCK_B=block_b,
+                SKIP_LEFT=skip_left,
+                num_warps=_split_warps(BLOCK_D) if block_b else 4,
             )
 
 
@@ -2088,7 +2134,7 @@ def _split_backward(ctx, values, oa, ob, da, db):
     dx = torch.zeros_like(values)
     if values.numel() == 0:
         return dx
-    if ctx.skip_left and not ctx.multirow:
+    if ctx.skip_left and not ctx.multirow and ctx.n_prefix_to_right:
         # The single-row primal computes the discarded output in full.
         da = db.new_zeros((values.size(0) - db.numel() // ctx.D, ctx.D))
     grid = (ctx.max_seq_len, ctx.B)
@@ -2115,11 +2161,18 @@ def _split_backward(ctx, values, oa, ob, da, db):
         )
         options["SKIP_LEFT"] = ctx.skip_left
         grid = (triton.cdiv(ctx.max_seq_len, options["BLOCK_N"]), ctx.B)
+    elif not ctx.n_prefix_to_right:
+        block_b = _packed_split_block(values.size(0), ctx.B)
+        options.update(batches=ctx.B, BLOCK_B=block_b, SKIP_LEFT=ctx.skip_left)
+        if block_b:
+            grid = (values.size(0),)
+            options["num_warps"] = _split_warps(block_d)
+    skip = ctx.skip_left and (ctx.multirow or not ctx.n_prefix_to_right)
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
         OffsetsB=vtc.Const(None if ctx.is_dense_b else ob),
-        OutA=vtc.Const(0) if ctx.multirow and ctx.skip_left else _split_seed(da),
+        OutA=vtc.Const(0) if skip else _split_seed(da),
         OutB=_split_seed(db),
         D=ctx.D,
         stride_id=ctx.D,
@@ -2216,17 +2269,14 @@ class _Split2DJaggedFunction(torch.autograd.Function):
                 f"{seq_len_a} + {seq_len_b}"
             )
         # pyre-ignore[6] Incompatible parameter type
-        if skip_left and (use_lb or _should_use_multirow()):
-            # Every multirow kernel guards its OutA use behind `if not SKIP_LEFT`,
-            # and the LB kernel writes no A rows for a 0-row buffer, so it is
-            # never dereferenced: skip the allocation entirely.
-            values_a = torch.empty((0, D), device=values.device, dtype=values.dtype)
-        else:
-            # skip_left without multirow still needs the full buffer: the single-row
-            # fallbacks take no SKIP_LEFT parameter and always store seq_len_a rows.
-            values_a = torch.empty(
-                (seq_len_a, D), device=values.device, dtype=values.dtype
-            )
+        skip_store = skip_left and (
+            use_lb or _should_use_multirow() or not n_prefix_to_right
+        )
+        values_a = torch.empty(
+            (0 if skip_store else seq_len_a, D),
+            device=values.device,
+            dtype=values.dtype,
+        )
         if use_lb:
             triton_split_2D_jagged_jagged_lb_fwd(
                 values=values,
@@ -2251,9 +2301,9 @@ class _Split2DJaggedFunction(torch.autograd.Function):
                 is_dense_b=is_dense_b,
                 is_replace=False,
                 BLOCK_D=BLOCK_D,
-                skip_left=skip_left and _should_use_multirow(),
+                skip_left=skip_store,
             )
-        if skip_left and not use_lb and not _should_use_multirow():
+        if skip_left and not skip_store:
             # The fallback wrote the full left output; drop it so the returned
             # shape does not depend on which kernel was dispatched.
             values_a = torch.empty((0, D), device=values.device, dtype=values.dtype)

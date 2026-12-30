@@ -1631,39 +1631,37 @@ def split_2D_jagged_w_prefix(
         seq_len_b = seq_end_b - seq_start_b
     if IS_REPLACE:
         seq_len = seq_len_a
+        seq_start = seq_start_a
+        out_seq_b_start = seq_len_a - seq_len_b
     else:
         seq_len = seq_len_a + seq_len_b
-    # Keep the guard structured when Triton inlines this helper for AD.
-    if off_n < seq_len:
-        if IS_REPLACE:
-            seq_start = seq_start_a
-            out_seq_b_start = seq_len_a - seq_len_b
-        else:
-            seq_start = seq_start_a + seq_start_b
-            out_seq_b_start = seq_len_a + n_prefix_to_B
+        seq_start = seq_start_a + seq_start_b
+        out_seq_b_start = seq_len_a + n_prefix_to_B
 
-        offs_d = tl.arange(0, BLOCK_D)
-        d_mask = offs_d < D
-        in_ptrs = JaggedIn + (seq_start + off_n).to(tl.int64) * stride_id + offs_d
-        v = tl.load(in_ptrs, mask=d_mask)
+    offs_d = tl.arange(0, BLOCK_D)
+    # Guard every access, including the input load, with the row bound.
+    # A branch around the stores prevents VTC from borrowing both seeds.
+    d_mask = (offs_d < D) & (off_n < seq_len)
+    in_ptrs = JaggedIn + (seq_start + off_n).to(tl.int64) * stride_id + offs_d
+    v = tl.load(in_ptrs, mask=d_mask)
 
-        # Determine whether this position writes to A or B.
-        # Using mask-based stores avoids a pointer phi node (OutA vs OutB),
-        # which fails on AMD when the inductor applies tt.pointer_range asymmetrically.
-        use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
+    # Determine whether this position writes to A or B.
+    # Using mask-based stores avoids a pointer phi node (OutA vs OutB),
+    # which fails on AMD when the inductor applies tt.pointer_range asymmetrically.
+    use_a = (off_n < out_seq_b_start) & (off_n >= n_prefix_to_B)
 
-        # Store to A
-        off_a = off_n - n_prefix_to_B
-        out_a_ptrs = OutA + (off_a + seq_start_a).to(tl.int64) * stride_ad + offs_d
-        tl.store(out_a_ptrs, v, mask=use_a & d_mask)
+    # Store to A
+    off_a = off_n - n_prefix_to_B
+    out_a_ptrs = OutA + (off_a + seq_start_a).to(tl.int64) * stride_ad + offs_d
+    tl.store(out_a_ptrs, v, mask=use_a & d_mask)
 
-        # Store to B
-        off_b = off_n - out_seq_b_start + n_prefix_to_B
-        off_b = tl.where(
-            off_n < n_prefix_to_B, off_b + out_seq_b_start - n_prefix_to_B, off_b
-        )
-        out_b_ptrs = OutB + (off_b + seq_start_b).to(tl.int64) * stride_bd + offs_d
-        tl.store(out_b_ptrs, v, mask=~use_a & d_mask)
+    # Store to B
+    off_b = off_n - out_seq_b_start + n_prefix_to_B
+    off_b = tl.where(
+        off_n < n_prefix_to_B, off_b + out_seq_b_start - n_prefix_to_B, off_b
+    )
+    out_b_ptrs = OutB + (off_b + seq_start_b).to(tl.int64) * stride_bd + offs_d
+    tl.store(out_b_ptrs, v, mask=~use_a & d_mask)
 
 
 @triton.jit

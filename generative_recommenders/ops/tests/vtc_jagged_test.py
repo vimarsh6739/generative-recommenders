@@ -131,6 +131,47 @@ class JaggedTest(unittest.TestCase):
                 expected = (a[:0] if skip else a, b.view(4, 12, 35) if dense else b)
                 check_vjp(actual, expected, (x,))
 
+    def check_sparse_split(self, multi):
+        ops.set_split_concat_2d_jagged_multirow_kernel(multi)
+        ops.set_split_concat_2d_jagged_lb_kernel(False)
+        # Almost all programs are outside their sequence. Some sequences
+        # consist entirely of the prefix, and some can be empty.
+        left = [0, 3, 0, 0, 0, 0, 6, 0]
+        for prefix in (0, 2):
+            right = [prefix + n for n in (0, 0, 5, 0, 1, 0, 2, 0)]
+            na, nb = sum(left), sum(right)
+            x = torch.randn(na + nb, 67, device="cuda", requires_grad=True)
+            a, b = [], []
+            parts = x.split([n + m for n, m in zip(left, right, strict=True)])
+            for part, n in zip(parts, left, strict=True):
+                a.append(part[prefix : prefix + n])
+                b.extend((part[:prefix], part[prefix + n :]))
+            for skip in (False, True):
+                actual = ops.triton_split_2D_jagged(
+                    x,
+                    129,
+                    offsets(left),
+                    offsets(right),
+                    0,
+                    prefix,
+                    na,
+                    nb,
+                    skip_left=skip,
+                )
+                expected = (x[:0] if skip else torch.cat(a), torch.cat(b))
+                check_vjp(actual, expected, (x,))
+                # Two incoming views of one allocation must stay intact.
+                seeds = torch.randn_like(x)
+                before = seeds.clone()
+                pair = (seeds[:0] if skip else seeds[:na], seeds[na:])
+                got = torch.autograd.grad(actual, x, pair)
+                want = torch.autograd.grad(expected, x, pair)
+                torch.testing.assert_close(got, want, rtol=0, atol=0)
+                torch.testing.assert_close(seeds, before, rtol=0, atol=0)
+
+    def test_sparse_split(self):
+        self.check_sparse_split(multi=False)
+
     def test_split(self):
         self.split()
 

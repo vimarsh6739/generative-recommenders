@@ -290,6 +290,14 @@ class JaggedTest(unittest.TestCase):
     def test_helion_split(self):
         self.split(helion=True)
 
+    def test_helion_split_packed_boundaries(self):
+        self.check_split_boundaries(
+            lambda x, oa, ob, n, m: ops.helion_split_2D_jagged(x, 16, oa, ob)
+        )
+        x = torch.randn(13, 35, device="cuda", requires_grad=True)
+        outputs = ops.helion_split_2D_jagged(x, 12, offsets([4]), offsets([8]))
+        check_vjp(outputs, (x[:4], x[4:12]), (x,))
+
     def test_helion_split_tile_boundaries(self):
         # Cross a row tile, an empty sequence and the feature-loop bound.
         # Also pass two views of a single cotangent allocation.
@@ -299,6 +307,7 @@ class JaggedTest(unittest.TestCase):
             (35, torch.bfloat16),
             (129, torch.bfloat16),
             (1025, torch.float32),
+            (2049, torch.float32),
         ):
             x = torch.randn(12, width, device="cuda", dtype=dtype, requires_grad=True)
             oa, ob = offsets([3, 0, 0, 3]), offsets([2, 0, 4, 0])

@@ -2885,76 +2885,43 @@ def _helion_split_2d_jagged_kernel(
     D: tl.constexpr,
     _BLOCK_SIZE_0: tl.constexpr,
     _BLOCK_SIZE_1: tl.constexpr,
-    SKIP_LEFT: tl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    SKIP_LEFT: tl.constexpr = False,
+    batches=0,
+    num_rows=0,
+    BLOCK_B: tl.constexpr = 0,
 ) -> None:
-    # Get program ID and decompose to batch and sequence block coordinates
-    program_id = tl.program_id(0)
-    flat_program_id = program_id
-    batch_id = triton_helpers.div_floor_integer(
-        flat_program_id,
-        triton_helpers.div_floor_integer(
-            -1 + _BLOCK_SIZE_0 + max_seq_len, _BLOCK_SIZE_0
-        ),
-    )
-    seq_block_id = triton_helpers.remainder_integer(  # noqa: F841
-        flat_program_id,
-        triton_helpers.div_floor_integer(
-            -1 + _BLOCK_SIZE_0 + max_seq_len, _BLOCK_SIZE_0
-        ),
-    )
-    # Load output boundaries for part A
-    out_a_start = tl.load(offsets_a + batch_id * 1, None, eviction_policy="evict_last")
-    batch_id_plus_1 = 1 + triton_helpers.div_floor_integer(
-        flat_program_id,
-        triton_helpers.div_floor_integer(
-            -1 + _BLOCK_SIZE_0 + max_seq_len, _BLOCK_SIZE_0
-        ),
-    )
-    out_a_end = tl.load(
-        offsets_a + batch_id_plus_1 * 1, None, eviction_policy="evict_last"
-    )
-    len_a = out_a_end - out_a_start
-    # Load output boundaries for part B
-    out_b_start = tl.load(offsets_b + batch_id * 1, None)
-    out_b_end = tl.load(
-        offsets_b + batch_id_plus_1 * 1, None, eviction_policy="evict_last"
-    )
-    len_b = out_b_end - out_b_start
-    # Compute input start and total length for this batch
-    input_start = out_a_start + out_b_start
-    total_len = len_a + len_b
-    # Calculate sequence offset for this block
-    seq_offset = _BLOCK_SIZE_0 * triton_helpers.remainder_integer(
-        flat_program_id,
-        triton_helpers.div_floor_integer(
-            -1 + _BLOCK_SIZE_0 + max_seq_len, _BLOCK_SIZE_0
-        ),
-    )
-    if SKIP_LEFT:
-        has_work = (seq_offset < total_len) & (seq_offset + _BLOCK_SIZE_0 > len_a)
+    pid = tl.program_id(0)
+    lane = tl.arange(0, _BLOCK_SIZE_0)
+    if BLOCK_B:
+        row = pid * _BLOCK_SIZE_0 + lane
+        row_a, row_b, is_part_a = _packed_split_rows(
+            row, offsets_a, offsets_b, 0, 0, 0, batches, BLOCK_B, False, False
+        )
+        valid = row < num_rows
     else:
-        has_work = total_len > seq_offset
-    # An early return lets the reverse prove it can borrow the two seeds
-    # when the feature loop has a single iteration.
-    if not has_work:
-        return
+        # Preserve Helion's flattened (batch, sequence block) grid for
+        # larger batches. Compute the quotient and remainder only once.
+        blocks = triton_helpers.div_floor_integer(
+            max_seq_len + _BLOCK_SIZE_0 - 1, _BLOCK_SIZE_0
+        )
+        batch = triton_helpers.div_floor_integer(pid, blocks)
+        start = _BLOCK_SIZE_0 * triton_helpers.remainder_integer(pid, blocks)
+        a = tl.load(offsets_a + batch, eviction_policy="evict_last")
+        b = tl.load(offsets_b + batch)
+        len_a = tl.load(offsets_a + batch + 1, eviction_policy="evict_last") - a
+        len_b = tl.load(offsets_b + batch + 1, eviction_policy="evict_last") - b
+        if start >= len_a + len_b:
+            return
+        if SKIP_LEFT:
+            if start + _BLOCK_SIZE_0 <= len_a:
+                return
 
-    # Generate row indices for this sequence block
-    seq_range = tl.arange(0, _BLOCK_SIZE_0)
-    seq_offset_i32 = tl.cast(seq_offset, tl.int32)
-    row_indices = seq_range + seq_offset_i32
-
-    # Create masks for valid rows and parts A/B
-    total_len_i32 = tl.cast(total_len[None], tl.int32)
-    len_a_i32 = tl.cast(len_a[None], tl.int32)
-    valid_mask = row_indices < total_len_i32
-    is_part_a = row_indices < len_a_i32
-    is_part_b = (row_indices >= len_a_i32) & valid_mask
-
-    # Extract scalar values once
-    input_start_i64 = tl.cast(input_start[None, None], tl.int64)
-    out_a_start_i64 = tl.cast(out_a_start[None, None], tl.int64)
-    out_b_start_i64 = tl.cast(out_b_start[None, None], tl.int64)
+        index = start + lane
+        row = (a + b).to(tl.int64) + index
+        row_a = a.to(tl.int64) + index
+        row_b = b.to(tl.int64) + index - len_a
+        is_part_a = index < len_a
+        valid = index < len_a + len_b
 
     # Process features in smaller tiles
     for feature_offset in tl.range(
@@ -2968,51 +2935,20 @@ def _helion_split_2d_jagged_kernel(
     ):
         feature_indices = feature_offset + tl.arange(0, _BLOCK_SIZE_1).to(tl.int32)
 
-        # Compute D constant and feature mask once per feature iteration
-        D_i64 = tl.cast(D, tl.int64)
-        D_i32 = tl.cast(D, tl.int32)
-        feature_mask = feature_indices < D_i32
-
-        # Compute input pointers shared by parts A and B
-        row_subscript = tl.cast(row_indices[:, None], tl.int64)
-        input_row = input_start_i64 + row_subscript
-        input_ptrs = values_flat + input_row * D_i64 + feature_indices[None, :]
-
-        # Parts A and B are masked separately, so SKIP_LEFT elides the left
-        # read too; out_a_flat is 0-row and never dereferenced.
-        if not SKIP_LEFT:
-            # Compute pointers for part A
-            out_a_row = out_a_start_i64 + row_subscript
-            out_a_ptrs = out_a_flat + out_a_row * D_i64 + feature_indices[None, :]
-
-            mask_a = (
-                is_part_a[:, None] & valid_mask[:, None] & feature_mask[None, :]
-            )
-
-            # Load and store part A data
-            slice_a = tl.load(
-                input_ptrs,
-                mask_a,
-                other=0,
-                eviction_policy="evict_first",
-            )
-            tl.store(out_a_ptrs, slice_a, mask_a)
-
-        # Compute pointers for part B
-        row_minus_len_a = row_subscript - tl.cast(len_a_i32, tl.int64)
-        out_b_row = out_b_start_i64 + row_minus_len_a
-        out_b_ptrs = out_b_flat + out_b_row * D_i64 + feature_indices[None, :]
-
-        mask_b = is_part_b[:, None] & feature_mask[None, :]
-
-        # Load and store part B data
-        slice_b = tl.load(
-            input_ptrs,
-            mask_b,
-            other=0,
-            eviction_policy="evict_first",
+        # The sides are disjoint. Loading each input element once also
+        # leaves just one gradient write in the generated reverse.
+        mask = valid[:, None] & (feature_indices[None, :] < D)
+        if SKIP_LEFT:
+            mask = mask & ~is_part_a[:, None]
+        source = row[:, None].to(tl.int64) * D + feature_indices[None, :]
+        value = tl.load(
+            values_flat + source, mask, other=0, eviction_policy="evict_first"
         )
-        tl.store(out_b_ptrs, slice_b, mask_b)
+        if not SKIP_LEFT:
+            dest_a = row_a[:, None].to(tl.int64) * D + feature_indices[None, :]
+            tl.store(out_a_flat + dest_a, value, mask & is_part_a[:, None])
+        dest_b = row_b[:, None].to(tl.int64) * D + feature_indices[None, :]
+        tl.store(out_b_flat + dest_b, value, mask & ~is_part_a[:, None])
 
 
 _helion_split_vjp = vtc.autodiff(
@@ -3045,6 +2981,12 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
         seq_len_a = int(offsets_a[-1].item())
         seq_len_b = int(offsets_b[-1].item())
 
+        # Helion also accepts storage with trailing rows outside both parts.
+        ctx.block_b = (
+            _packed_split_block(values.size(0), offsets_a.size(0) - 1)
+            if seq_len_a + seq_len_b == values.size(0)
+            else 0
+        )
         values_a, values_b = _helion_split_2D_jagged_impl(
             values=values,
             max_seq_len=max_seq_len,
@@ -3054,6 +2996,7 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
             total_len_a=seq_len_a,
             total_len_b=seq_len_b,
             skip_left=skip_left,
+            block_b=ctx.block_b,
         )
 
         ctx.save_for_backward(offsets_a, offsets_b, values)
@@ -3067,18 +3010,19 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
         values = values.contiguous()
         dx = torch.zeros_like(values)
         if values.numel():
-            # Bound the two live masked gradients and their 64-bit indices.
-            # Cover a whole row when possible. Retain the forward grid
-            # for sparse batches that would overflow CUDA's grid-x bound.
-            cols = min(1024, triton.next_power_of_2(values.size(1)))
-            rows, warps, stages = max(1, 256 // cols), 4, 1
             batch = oa.size(0) - 1
-            rows, warps = _split_reverse_tile(
-                values.dtype, batch * ctx.max_seq_len, cols, rows, warps
-            )
-            if batch * triton.cdiv(ctx.max_seq_len, rows) >= 2**31:
-                rows, cols, warps, stages = _helion_split_config(values)
-            grid = (batch * triton.cdiv(ctx.max_seq_len, rows),)
+            if ctx.block_b:
+                rows, cols, warps, stages = _helion_packed_config(values)
+                grid = (triton.cdiv(values.size(0), rows),)
+            else:
+                cols = min(1024, triton.next_power_of_2(values.size(1)))
+                rows, warps = _split_reverse_tile(
+                    values.dtype, batch * ctx.max_seq_len, cols, max(1, 256 // cols), 4
+                )
+                stages = 1
+                if batch * triton.cdiv(ctx.max_seq_len, rows) >= 2**31:
+                    rows, cols, warps, stages = _helion_split_config(values)
+                grid = (batch * triton.cdiv(ctx.max_seq_len, rows),)
             _helion_split_vjp[grid](
                 vtc.Const(oa),
                 vtc.Const(ob),
@@ -3090,10 +3034,19 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
                 rows,
                 cols,
                 SKIP_LEFT=ctx.skip_left,
+                batches=batch,
+                num_rows=values.size(0),
+                BLOCK_B=ctx.block_b,
                 num_warps=warps,
                 num_stages=stages,
             )
         return dx, None, None, None, None, None
+
+
+def _helion_packed_config(values):
+    cols = min(2048, triton.next_power_of_2(values.size(1)))
+    rows, warps = _packed_split_tile(values.size(0), cols)
+    return rows, cols, warps, 1
 
 
 def _helion_split_config(values):
@@ -3111,8 +3064,11 @@ def _helion_split_2D_jagged_impl(
     total_len_a: Optional[int] = None,
     total_len_b: Optional[int] = None,
     skip_left: bool = False,
+    block_b: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    block_size_0, block_size_1, num_warps, num_stages = _helion_split_config(values)
+    block_size_0, block_size_1, num_warps, num_stages = (
+        _helion_packed_config(values) if block_b else _helion_split_config(values)
+    )
     return _helion_split_2d_jagged(
         values,
         max_seq_len,
@@ -3126,6 +3082,7 @@ def _helion_split_2D_jagged_impl(
         total_len_a=total_len_a,
         total_len_b=total_len_b,
         skip_left=skip_left,
+        block_b=block_b,
     )
 
 
@@ -3142,6 +3099,7 @@ def _helion_split_2d_jagged(
     total_len_a: Optional[int] = None,
     total_len_b: Optional[int] = None,
     skip_left: bool = False,
+    block_b: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     values = values.contiguous()
     num_batches = offsets_a.size(0) - 1
@@ -3158,7 +3116,11 @@ def _helion_split_2d_jagged(
     values_flat = values.view(-1)
     out_a_flat = out_a.view(-1)
     out_b_flat = out_b.view(-1)
-    total_programs = num_batches * num_seq_blocks
+    total_programs = (
+        triton.cdiv(values.size(0), block_size_0)
+        if block_b
+        else num_batches * num_seq_blocks
+    )
 
     # pyre-ignore[28]
     _helion_split_2d_jagged_kernel[(total_programs,)](
@@ -3176,6 +3138,9 @@ def _helion_split_2d_jagged(
         block_size_1,
         # pyrefly: ignore [bad-argument-type]
         SKIP_LEFT=skip_left,
+        batches=num_batches,
+        num_rows=values.size(0),
+        BLOCK_B=block_b,
         # pyrefly: ignore [unexpected-keyword]
         num_warps=num_warps,
         # pyrefly: ignore [unexpected-keyword]

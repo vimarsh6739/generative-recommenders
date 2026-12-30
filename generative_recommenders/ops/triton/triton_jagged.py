@@ -3050,12 +3050,14 @@ class _HelionSplit2DJaggedFunction(torch.autograd.Function):
         dx = torch.zeros_like(values)
         if values.numel():
             # Bound the two live masked gradients and their 64-bit indices.
-            # Cover a whole row when possible, with two elements per lane
-            # for narrow rows. Keep the forward grid for very sparse batches
-            # that would overflow CUDA's grid-x limit after retiling.
+            # Cover a whole row when possible. Retain the forward grid
+            # for sparse batches that would overflow CUDA's grid-x bound.
             cols = min(1024, triton.next_power_of_2(values.size(1)))
             rows, warps, stages = max(1, 256 // cols), 4, 1
             batch = oa.size(0) - 1
+            rows, warps = _split_reverse_tile(
+                values.dtype, batch * ctx.max_seq_len, cols, rows, warps
+            )
             if batch * triton.cdiv(ctx.max_seq_len, rows) >= 2**31:
                 rows, cols, warps, stages = _helion_split_config(values)
             grid = (batch * triton.cdiv(ctx.max_seq_len, rows),)

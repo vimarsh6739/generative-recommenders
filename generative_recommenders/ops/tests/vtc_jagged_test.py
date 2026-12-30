@@ -221,6 +221,8 @@ class JaggedTest(unittest.TestCase):
         # Also pass two views of a single cotangent allocation.
         for width, dtype in (
             (67, torch.float32),
+            (67, torch.float16),
+            (35, torch.bfloat16),
             (129, torch.bfloat16),
             (1025, torch.float32),
         ):

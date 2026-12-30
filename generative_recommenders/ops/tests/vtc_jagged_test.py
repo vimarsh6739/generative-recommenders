@@ -131,7 +131,7 @@ class JaggedTest(unittest.TestCase):
                 expected = (a[:0] if skip else a, b.view(4, 12, 35) if dense else b)
                 check_vjp(actual, expected, (x,))
 
-    def check_sparse_split(self, multi):
+    def check_sparse_split(self, multi, dtype=torch.float32):
         ops.set_split_concat_2d_jagged_multirow_kernel(multi)
         ops.set_split_concat_2d_jagged_lb_kernel(False)
         # Almost all programs are outside their sequence. Some sequences
@@ -140,7 +140,9 @@ class JaggedTest(unittest.TestCase):
         for prefix in (0, 2):
             right = [prefix + n for n in (0, 0, 5, 0, 1, 0, 2, 0)]
             na, nb = sum(left), sum(right)
-            x = torch.randn(na + nb, 67, device="cuda", requires_grad=True)
+            x = torch.randn(
+                na + nb, 67, device="cuda", dtype=dtype, requires_grad=True
+            )
             a, b = [], []
             parts = x.split([n + m for n, m in zip(left, right, strict=True)])
             for part, n in zip(parts, left, strict=True):
@@ -190,6 +192,17 @@ class JaggedTest(unittest.TestCase):
 
     def test_sparse_split_multi(self):
         self.check_sparse_split(multi=True)
+
+    def test_narrow_split_multi(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            self.check_sparse_split(multi=True, dtype=dtype)
+            # Check both sides of the padded-grid bound independently
+            # of the forward autotuner's choice on this GPU.
+            tile = ops._split_reverse_tile
+            self.assertEqual(tile(dtype, 2048, 128, 4, 4), (1, 4))
+            self.assertEqual(tile(dtype, 2049, 128, 4, 4), (4, 4))
+            self.assertEqual(tile(dtype, 1024, 64, 1, 1), (1, 2))
+            self.assertEqual(tile(dtype, 1024, 32, 8, 4), (4, 4))
 
     def test_split_multi(self):
         self.split(multi=True)

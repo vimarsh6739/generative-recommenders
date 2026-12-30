@@ -2066,6 +2066,16 @@ _split_prefix_vjp = vtc.autodiff(
 )
 
 
+def _split_reverse_tile(dtype, padded_rows, cols, rows, warps):
+    # Several FP16/BF16 atomic updates per lane can serialize on small
+    # grids. Aim for one element per lane with at most four warps.
+    # Keep the forward grouping for longer or very sparse batches.
+    if dtype in (torch.bfloat16, torch.float16) and padded_rows <= 2048:
+        rows = min(rows, max(1, 128 // cols))
+        warps = max(warps, min(4, triton.cdiv(rows * cols, 32)))
+    return rows, warps
+
+
 def _split_backward(ctx, values, oa, ob, da, db):
     # Offsets refer to flattened rows, including when a dense side is 3D.
     values = values.contiguous()
@@ -2087,8 +2097,16 @@ def _split_backward(ctx, values, oa, ob, da, db):
             IS_DENSE_B=ctx.is_dense_b,
             IS_REPLACE=False,
         )
+    block_d = triton.next_power_of_2(ctx.D)
     if ctx.multirow:
         options.update(ctx.config.all_kwargs())
+        options["BLOCK_N"], options["num_warps"] = _split_reverse_tile(
+            values.dtype,
+            ctx.B * ctx.max_seq_len,
+            block_d,
+            options["BLOCK_N"],
+            options["num_warps"],
+        )
         options["SKIP_LEFT"] = ctx.skip_left
         grid = (triton.cdiv(ctx.max_seq_len, options["BLOCK_N"]), ctx.B)
     kernel[grid](
@@ -2101,7 +2119,7 @@ def _split_backward(ctx, values, oa, ob, da, db):
         stride_id=ctx.D,
         stride_ad=ctx.D,
         stride_bd=ctx.D,
-        BLOCK_D=triton.next_power_of_2(ctx.D),
+        BLOCK_D=block_d,
         **options,
     )
     return dx

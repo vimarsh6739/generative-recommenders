@@ -42,6 +42,7 @@ from generative_recommenders.ops.triton.triton_jagged_lb import (
     triton_split_lb_vjp,
     triton_split_2D_jagged_jagged_lb_fwd,
 )
+from generative_recommenders.ops.triton.vtc_buffers import cast_tensors, zeroed_like
 from generative_recommenders.ops.triton.vtc_packing import _concat_input, _split_seed
 from generative_recommenders.ops.utils import is_sm90, is_sm90_plus
 from torch._inductor.runtime import triton_helpers
@@ -779,18 +780,18 @@ def _bmm_backward(ctx, dy):
         dy = dy.float()
         x = x.new_zeros(x.shape[0], 1)
         w = w.new_zeros(batch, 1, n)
-    dx = torch.zeros_like(x, dtype=torch.float32)
-    dw = torch.zeros_like(w, dtype=torch.float32)
-    # A packed N x K matrix can be bound in physical order. The explicit
-    # strides below still address its logical K x N layout. Both tensors
-    # then satisfy the contiguous zeroed-gradient contract without a copy.
-    dense = vtc.Duplicated(w, dw) if w.is_contiguous() else vtc.Duplicated(w.mT, dw.mT)
     if has_bias:
         bias_type = bias.dtype
         if bias_type not in (torch.float16, torch.bfloat16):
             bias = bias.float()
         bias = bias.contiguous()
-        db = torch.zeros_like(bias, dtype=torch.float32)
+        dx, dw, db = zeroed_like((x, w, bias), dtype=torch.float32)
+    else:
+        dx, dw = zeroed_like((x, w), dtype=torch.float32)
+    # A packed N x K matrix can be bound in physical order. The explicit
+    # strides below still address its logical K x N layout. Both tensors
+    # then satisfy the contiguous zeroed-gradient contract without a copy.
+    dense = vtc.Duplicated(w, dw) if w.is_contiguous() else vtc.Duplicated(w.mT, dw.mT)
     # Reverse carries two dots. Subdivide small grids to expose parallel
     # work. On longer rows, reduce more terms per program and keep grid-y
     # within the same limit as the smallest forward tile.
@@ -823,7 +824,12 @@ def _bmm_backward(ctx, dy):
         num_warps=warps,
         num_stages=1,
     )
-    return dx[:, :k].to(x_type), dw[:, :k].to(w_type), db.to(bias_type) if has_bias else None
+    if k == 0:
+        dx, dw = dx[:, :0], dw[:, :0]
+    if has_bias:
+        return cast_tensors((dx, dw, db), (x_type, w_type, bias_type))
+    dx, dw = cast_tensors((dx, dw), (x_type, w_type))
+    return dx, dw, None
 
 
 class _JaggedDenseBmmFunction(torch.autograd.Function):

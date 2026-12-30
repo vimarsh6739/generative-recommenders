@@ -53,7 +53,11 @@ class BmmTest(unittest.TestCase):
             original = dy.clone()
             got = torch.autograd.grad(actual, inputs, dy, retain_graph=True)
             want = torch.autograd.grad(expected, inputs, dy.double(), retain_graph=True)
-            for grad, ref in zip(got, want, strict=True):
+            live = [t for t in got if t.numel()]
+            pointers = {t.untyped_storage().data_ptr() for t in live}
+            self.assertEqual(len(pointers), len(live))
+            for grad, ref, value in zip(got, want, inputs, strict=True):
+                self.assertEqual(grad.dtype, value.dtype)
                 check(grad, ref)
             torch.testing.assert_close(dy, original, rtol=0, atol=0)
 
@@ -63,6 +67,7 @@ class BmmTest(unittest.TestCase):
 
     def test_no_bias(self):
         self.check_product("none", torch.float32)
+        self.check_product("none", torch.bfloat16)
 
     def test_elementwise(self):
         self.check_product("element", torch.bfloat16)

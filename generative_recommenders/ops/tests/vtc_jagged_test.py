@@ -219,6 +219,16 @@ class JaggedTest(unittest.TestCase):
                 y = ops.triton_concat_2D_jagged(5, a, b, offsets([na]), offsets([nb]))
                 check_vjp((y,), (torch.cat((a, b)),), (a, b))
 
+    def test_split_prefix_boundaries(self):
+        ops.set_split_concat_2d_jagged_multirow_kernel(False)
+        ops.set_split_concat_2d_jagged_lb_kernel(False)
+        self.check_split_boundaries(
+            lambda x, oa, ob, n, m: ops.triton_split_2D_jagged(
+                x, 16, oa, ob, 0, 2, n, m
+            ),
+            prefix=2,
+        )
+
     def test_split_prefix(self):
         self.split(prefix=2)
 

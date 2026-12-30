@@ -1761,6 +1761,9 @@ def split_2D_jagged_jagged_w_prefix(
     stride_bd,
     n_prefix_to_B,
     BLOCK_D: tl.constexpr,
+    batches=0,
+    BLOCK_B: tl.constexpr = 0,
+    SKIP_LEFT: tl.constexpr = False,
 ):
     split_2D_jagged_w_prefix(
         JaggedIn,
@@ -1778,9 +1781,9 @@ def split_2D_jagged_jagged_w_prefix(
         IS_DENSE_B=False,
         BLOCK_D=BLOCK_D,
         IS_REPLACE=False,
-        batches=0,
-        BLOCK_B=0,
-        SKIP_LEFT=False,
+        batches=batches,
+        BLOCK_B=BLOCK_B,
+        SKIP_LEFT=SKIP_LEFT,
     )
 
 
@@ -1802,6 +1805,8 @@ def _triton_split_2D_jagged_internal(
     skip_left: bool = False,
 ) -> None:
     use_multirow = _should_use_multirow()
+    block_b = 0 if is_replace else _packed_split_block(jagged_in.size(0), B)
+    single_grid = (jagged_in.size(0),) if block_b else (max_seq_len, B)
     if n_prefix != 0:
         if use_multirow:
 
@@ -1823,12 +1828,7 @@ def _triton_split_2D_jagged_internal(
                 SKIP_LEFT=skip_left,
             )
         else:
-            assert not skip_left, (
-                "skip_left=True reached the single-row fallback, which has no "
-                "SKIP_LEFT parameter and always stores seq_len_a rows into OutA. "
-                "Callers must pass `skip_left and _should_use_multirow()`."
-            )
-            split_2D_jagged_jagged_w_prefix[(max_seq_len, B)](
+            split_2D_jagged_jagged_w_prefix[single_grid](
                 JaggedIn=jagged_in,
                 OffsetsA=offsets_a,
                 OffsetsB=offsets_b,
@@ -1840,6 +1840,10 @@ def _triton_split_2D_jagged_internal(
                 stride_bd=out_b.stride(0),
                 n_prefix_to_B=n_prefix,
                 BLOCK_D=BLOCK_D,  # pyre-ignore[6]
+                batches=B,
+                BLOCK_B=block_b,
+                SKIP_LEFT=skip_left,
+                num_warps=_split_warps(BLOCK_D) if block_b else 4,
             )
     else:
         if use_multirow:
@@ -1865,9 +1869,7 @@ def _triton_split_2D_jagged_internal(
                 SKIP_LEFT=skip_left,  # pyre-ignore[6]
             )
         else:
-            block_b = 0 if is_replace else _packed_split_block(jagged_in.size(0), B)
-            grid = (jagged_in.size(0),) if block_b else (max_seq_len, B)
-            split_2D_jagged[grid](
+            split_2D_jagged[single_grid](
                 JaggedIn=jagged_in,
                 DenseSize=dense_size,
                 OffsetsA=offsets_a,
@@ -2134,9 +2136,6 @@ def _split_backward(ctx, values, oa, ob, da, db):
     dx = torch.zeros_like(values)
     if values.numel() == 0:
         return dx
-    if ctx.skip_left and not ctx.multirow and ctx.n_prefix_to_right:
-        # The single-row primal computes the discarded output in full.
-        da = db.new_zeros((values.size(0) - db.numel() // ctx.D, ctx.D))
     grid = (ctx.max_seq_len, ctx.B)
     if ctx.n_prefix_to_right:
         kernel = _split_prefix_multi_vjp if ctx.multirow else _split_prefix_vjp
@@ -2161,18 +2160,17 @@ def _split_backward(ctx, values, oa, ob, da, db):
         )
         options["SKIP_LEFT"] = ctx.skip_left
         grid = (triton.cdiv(ctx.max_seq_len, options["BLOCK_N"]), ctx.B)
-    elif not ctx.n_prefix_to_right:
+    else:
         block_b = _packed_split_block(values.size(0), ctx.B)
         options.update(batches=ctx.B, BLOCK_B=block_b, SKIP_LEFT=ctx.skip_left)
         if block_b:
             grid = (values.size(0),)
             options["num_warps"] = _split_warps(block_d)
-    skip = ctx.skip_left and (ctx.multirow or not ctx.n_prefix_to_right)
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
         OffsetsB=vtc.Const(None if ctx.is_dense_b else ob),
-        OutA=vtc.Const(0) if skip else _split_seed(da),
+        OutA=vtc.Const(0) if ctx.skip_left else _split_seed(da),
         OutB=_split_seed(db),
         D=ctx.D,
         stride_id=ctx.D,
@@ -2269,11 +2267,8 @@ class _Split2DJaggedFunction(torch.autograd.Function):
                 f"{seq_len_a} + {seq_len_b}"
             )
         # pyre-ignore[6] Incompatible parameter type
-        skip_store = skip_left and (
-            use_lb or _should_use_multirow() or not n_prefix_to_right
-        )
         values_a = torch.empty(
-            (0 if skip_store else seq_len_a, D),
+            (0 if skip_left else seq_len_a, D),
             device=values.device,
             dtype=values.dtype,
         )
@@ -2301,12 +2296,8 @@ class _Split2DJaggedFunction(torch.autograd.Function):
                 is_dense_b=is_dense_b,
                 is_replace=False,
                 BLOCK_D=BLOCK_D,
-                skip_left=skip_store,
+                skip_left=skip_left,
             )
-        if skip_left and not skip_store:
-            # The fallback wrote the full left output; drop it so the returned
-            # shape does not depend on which kernel was dispatched.
-            values_a = torch.empty((0, D), device=values.device, dtype=values.dtype)
         if not skip_left and is_dense_a:
             values_a = values_a.reshape(B, dense_size, D)
         if is_dense_b:

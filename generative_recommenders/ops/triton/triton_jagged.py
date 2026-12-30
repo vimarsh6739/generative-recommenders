@@ -2095,7 +2095,7 @@ def _split_backward(ctx, values, oa, ob, da, db):
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
         OffsetsB=vtc.Const(None if ctx.is_dense_b else ob),
-        OutA=_split_seed(da),
+        OutA=vtc.Const(0) if ctx.multirow and ctx.skip_left else _split_seed(da),
         OutB=_split_seed(db),
         D=ctx.D,
         stride_id=ctx.D,
@@ -2699,37 +2699,37 @@ def split_2D_jagged_w_prefix_multirow(
     start_n = off_block_n * BLOCK_N
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, BLOCK_D)
-    # Keep the guard structured when Triton inlines this helper for AD.
-    if start_n < seq_len:
-        valid_mask = offs_n < seq_len
+    # This mask already covers every access, including completely empty
+    # tiles. An outer branch would force private copies of both seeds.
+    valid_mask = offs_n < seq_len
 
-        in_ptrs = (
-            JaggedIn
-            + (seq_start + offs_n[:, None]).to(tl.int64) * stride_id
+    in_ptrs = (
+        JaggedIn
+        + (seq_start + offs_n[:, None]).to(tl.int64) * stride_id
+        + offs_d[None, :]
+    )
+
+    v = tl.load(in_ptrs, mask=valid_mask[:, None] & (offs_d[None, :] < D), other=0.0)
+
+    to_a_mask = (offs_n < out_seq_b_start) & (offs_n >= n_prefix_to_B) & valid_mask
+    to_b_mask = ~to_a_mask & valid_mask
+
+    if not SKIP_LEFT:
+        off_a = offs_n - n_prefix_to_B
+        out_a_ptrs = (
+            OutA
+            + (off_a[:, None] + seq_start_a).to(tl.int64) * stride_ad
             + offs_d[None, :]
         )
+        tl.store(out_a_ptrs, v, mask=to_a_mask[:, None] & (offs_d[None, :] < D))
 
-        v = tl.load(in_ptrs, mask=valid_mask[:, None] & (offs_d[None, :] < D), other=0.0)
+    prefix_mask = offs_n < n_prefix_to_B
 
-        to_a_mask = (offs_n < out_seq_b_start) & (offs_n >= n_prefix_to_B) & valid_mask
-        to_b_mask = ~to_a_mask & valid_mask
-
-        if not SKIP_LEFT:
-            off_a = offs_n - n_prefix_to_B
-            out_a_ptrs = (
-                OutA
-                + (off_a[:, None] + seq_start_a).to(tl.int64) * stride_ad
-                + offs_d[None, :]
-            )
-            tl.store(out_a_ptrs, v, mask=to_a_mask[:, None] & (offs_d[None, :] < D))
-
-        prefix_mask = offs_n < n_prefix_to_B
-
-        off_b = tl.where(prefix_mask, offs_n, offs_n - out_seq_b_start + n_prefix_to_B)
-        out_b_ptrs = (
-            OutB + (off_b[:, None] + seq_start_b).to(tl.int64) * stride_bd + offs_d[None, :]
-        )
-        tl.store(out_b_ptrs, v, mask=to_b_mask[:, None] & (offs_d[None, :] < D))
+    off_b = tl.where(prefix_mask, offs_n, offs_n - out_seq_b_start + n_prefix_to_B)
+    out_b_ptrs = (
+        OutB + (off_b[:, None] + seq_start_b).to(tl.int64) * stride_bd + offs_d[None, :]
+    )
+    tl.store(out_b_ptrs, v, mask=to_b_mask[:, None] & (offs_d[None, :] < D))
 
 
 @triton_autotune(

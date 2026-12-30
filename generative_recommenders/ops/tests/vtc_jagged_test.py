@@ -205,6 +205,9 @@ class JaggedTest(unittest.TestCase):
         # The batch scan must never overflow its doubled row coordinates.
         self.assertEqual(ops._packed_split_block(2**30 - 1, 5), 8)
         self.assertEqual(ops._packed_split_block(2**30, 5), 0)
+        tiny = torch.empty(59, 16, device="cuda")
+        self.assertEqual(ops._split_scan_width(tiny, 64, 2), 0)
+        self.assertEqual(ops._split_scan_width(tiny.half(), 64, 2), 64)
 
     def test_split(self):
         self.split()
@@ -257,9 +260,26 @@ class JaggedTest(unittest.TestCase):
         # A packed tile can span several sequences and end in a partial row block.
         self.assertEqual(ops._packed_split_tile(368, 128), (1, 1))
         self.assertEqual(ops._packed_split_tile(7506, 32), (16, 4))
+        self.assertEqual(ops._packed_split_tile(7782, 128), (8, 4))
+        # The large-batch path can group aligned rows independently of
+        # the forward tuner. The final padded tile still needs its mask.
+        x = torch.empty(3827, 32, device="cuda")
+        config = dict(BLOCK_N=1, num_warps=2)
+        grid = ops._multirow_split_grid(x, 257, 30, 0, config)
+        self.assertEqual((grid, config["BLOCK_N"]), ((2, 257), 16))
 
     def test_split_multi(self):
         self.split(multi=True)
+
+    def test_split_prefix_multi_boundaries(self):
+        ops.set_split_concat_2d_jagged_multirow_kernel(True)
+        ops.set_split_concat_2d_jagged_lb_kernel(False)
+        self.check_split_boundaries(
+            lambda x, oa, ob, n, m: ops.triton_split_2D_jagged(
+                x, 16, oa, ob, 0, 2, n, m
+            ),
+            prefix=2,
+        )
 
     def test_split_prefix_multi(self):
         self.split(multi=True, prefix=2)

@@ -45,9 +45,12 @@ from generative_recommenders.ops.triton.triton_jagged_lb import (
 from generative_recommenders.ops.triton.vtc_buffers import cast_tensors, zeroed_like
 from generative_recommenders.ops.triton.vtc_packing import (
     _concat_input,
+    _multirow_split_grid,
     _packed_split_block,
     _packed_split_rows,
     _packed_split_tile,
+    _split_reverse_tile,
+    _split_scan_width,
     _split_seed,
     _split_warps,
 )
@@ -1806,14 +1809,16 @@ def _triton_split_2D_jagged_internal(
     skip_left: bool = False,
 ) -> None:
     use_multirow = _should_use_multirow()
-    block_b = 0 if is_replace else _packed_split_block(jagged_in.size(0), B)
+    block_b = 0 if is_replace else _split_scan_width(jagged_in, B, max_seq_len)
     single_grid = (jagged_in.size(0),) if block_b else (max_seq_len, B)
+
+    def grid(meta):
+        if block_b:
+            return (triton.cdiv(jagged_in.size(0), meta["BLOCK_N"]),)
+        return (triton.cdiv(max_seq_len, meta["BLOCK_N"]), B)
+
     if n_prefix != 0:
         if use_multirow:
-
-            def grid(meta):
-                return (triton.cdiv(max_seq_len, meta["BLOCK_N"]), B)
-
             split_2D_jagged_jagged_w_prefix_multirow[grid](
                 JaggedIn=jagged_in,
                 OffsetsA=offsets_a,
@@ -1827,6 +1832,9 @@ def _triton_split_2D_jagged_internal(
                 n_prefix_to_B=n_prefix,
                 BLOCK_D=BLOCK_D,
                 SKIP_LEFT=skip_left,
+                batches=B,
+                num_rows=jagged_in.size(0),
+                BLOCK_B=block_b,
             )
         else:
             split_2D_jagged_jagged_w_prefix[single_grid](
@@ -1848,12 +1856,6 @@ def _triton_split_2D_jagged_internal(
             )
     else:
         if use_multirow:
-
-            def grid(meta):
-                if block_b:
-                    return (triton.cdiv(jagged_in.size(0), meta["BLOCK_N"]),)
-                return (triton.cdiv(max_seq_len, meta["BLOCK_N"]), B)
-
             split_2D_jagged_multirow[grid](
                 JaggedIn=jagged_in,
                 DenseSize=dense_size,
@@ -2126,16 +2128,6 @@ _split_prefix_vjp = vtc.autodiff(
 )
 
 
-def _split_reverse_tile(dtype, padded_rows, cols, rows, warps):
-    # Several FP16/BF16 atomic updates per lane can serialize on small
-    # grids. Aim for one element per lane with at most four warps.
-    # Keep the forward grouping for longer or very sparse batches.
-    if dtype in (torch.bfloat16, torch.float16) and padded_rows <= 2048:
-        rows = min(rows, max(1, 128 // cols))
-        warps = max(warps, min(4, triton.cdiv(rows * cols, 32)))
-    return rows, warps
-
-
 def _split_backward(ctx, values, oa, ob, da, db):
     # Offsets refer to flattened rows, including when a dense side is 3D.
     values = values.contiguous()
@@ -2155,30 +2147,14 @@ def _split_backward(ctx, values, oa, ob, da, db):
             IS_REPLACE=False,
         )
     block_d = triton.next_power_of_2(ctx.D)
-    block_b = _packed_split_block(values.size(0), ctx.B)
+    block_b = _split_scan_width(values, ctx.B, ctx.max_seq_len)
     if ctx.multirow:
         options.update(ctx.config.all_kwargs())
-        if not ctx.n_prefix_to_right:
-            options.update(batches=ctx.B, num_rows=values.size(0), BLOCK_B=block_b)
-        if block_b and not ctx.n_prefix_to_right:
-            rows, warps = _packed_split_tile(values.size(0), block_d)
-            grid = (triton.cdiv(values.size(0), rows),)
-        else:
-            rows, warps = _split_reverse_tile(
-                values.dtype,
-                ctx.B * ctx.max_seq_len,
-                block_d,
-                options["BLOCK_N"],
-                options["num_warps"],
-            )
-            grid = (triton.cdiv(ctx.max_seq_len, rows), ctx.B)
-        options.update(BLOCK_N=rows, num_warps=warps)
-    else:
-        options.update(batches=ctx.B, BLOCK_B=block_b)
-        if block_b:
-            grid = (values.size(0),)
-            options["num_warps"] = _split_warps(block_d)
-    options["SKIP_LEFT"] = ctx.skip_left
+        grid = _multirow_split_grid(values, ctx.B, ctx.max_seq_len, block_b, options)
+    elif block_b:
+        grid = (values.size(0),)
+        options["num_warps"] = _split_warps(block_d)
+    options.update(batches=ctx.B, BLOCK_B=block_b, SKIP_LEFT=ctx.skip_left)
     kernel[grid](
         JaggedIn=vtc.Duplicated(values, dx),
         OffsetsA=vtc.Const(None if ctx.is_dense_a else oa),
@@ -2849,6 +2825,9 @@ def split_2D_jagged_jagged_w_prefix_multirow(
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SKIP_LEFT: tl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    batches=0,
+    num_rows=0,
+    BLOCK_B: tl.constexpr = 0,
 ):
     split_2D_jagged_w_prefix_multirow(
         JaggedIn,
@@ -2868,6 +2847,9 @@ def split_2D_jagged_jagged_w_prefix_multirow(
         BLOCK_N=BLOCK_N,
         IS_REPLACE=False,
         SKIP_LEFT=SKIP_LEFT,
+        batches=batches,
+        num_rows=num_rows,
+        BLOCK_B=BLOCK_B,
     )
 
 

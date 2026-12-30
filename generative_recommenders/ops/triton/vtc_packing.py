@@ -34,15 +34,61 @@ def _packed_split_block(rows, batches):
     return 0
 
 
+def _split_scan_width(values, batches, max_len):
+    # A short FP32 grid already fits in a few waves. Its native atomic
+    # adds are cheaper than scanning the offsets at every input row.
+    if values.dtype == torch.float32 and (max_len <= 8 or batches * max_len <= 256):
+        return 0
+    return _packed_split_block(values.size(0), batches)
+
+
 def _split_warps(elements):
     return min(8, max(1, elements // 128))
 
 
 def _packed_split_tile(rows, cols):
-    # Leave hundreds of programs for short sequences. On longer inputs,
-    # amortize the offset loads over at most 16 rows / 1024 padded elements.
-    tile = max(1, min(16, 1024 // cols, triton.next_power_of_2(rows) // 512))
-    return tile, _split_warps(tile * cols)
+    # Group narrow rows to amortize the lookup. Keep enough programs
+    # for small inputs and bound tile intermediates on long inputs.
+    count = triton.next_power_of_2(rows)
+    target = max(128 // cols, count // 512)
+    tile = max(1, min(16, 1024 // cols, count // 128, target))
+    # Extra warps replicate the offset reduction across a multirow tile.
+    warps = _split_warps(tile * cols)
+    return tile, min(warps, 4) if tile > 1 else warps
+
+
+def _split_reverse_tile(dtype, padded_rows, cols, rows, warps):
+    # Several FP16/BF16 atomic updates per lane can serialize on small
+    # grids. Aim for one element per lane with at most four warps.
+    # Keep the forward grouping for longer or very sparse batches.
+    if dtype in (torch.bfloat16, torch.float16) and padded_rows <= 2048:
+        rows = min(rows, max(1, 128 // cols))
+        warps = max(warps, min(4, triton.cdiv(rows * cols, 32)))
+    return rows, warps
+
+
+def _multirow_split_grid(values, batches, max_len, block_b, config):
+    """Specialize a copy of the forward configuration for the reverse."""
+    n, width = values.shape
+    cols = triton.next_power_of_2(width)
+    if block_b:
+        tile, warps = _packed_split_tile(n, cols)
+        grid = (triton.cdiv(n, tile),)
+    else:
+        padded = batches * max_len
+        # A forward tuned for a short batch can leave one program per
+        # padded row. Group the FP32 and vectorizable narrow updates while
+        # keeping scalar half-precision atomics on the original schedule.
+        if padded > 2048 and (values.dtype == torch.float32 or width % 16 == 0):
+            tile, warps = _packed_split_tile(padded, cols)
+            tile = min(tile, triton.next_power_of_2(max_len))
+        else:
+            tile, warps = _split_reverse_tile(
+                values.dtype, padded, cols, config["BLOCK_N"], config["num_warps"]
+            )
+        grid = (triton.cdiv(max_len, tile), batches)
+    config.update(num_rows=n, BLOCK_N=tile, num_warps=warps)
+    return grid
 
 
 @triton.jit
